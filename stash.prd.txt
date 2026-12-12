@@ -1,0 +1,98 @@
+Phase 1: v1 MVP (Core Workflow & Security Baseline)
+Goal: Deliver a secure, mobile-friendly personal stash where you log in from any device, view a unified list of snippets, notes, and files (including SSH keys and kubeconfig files), copy or download them, and delete them cleanly.
+
+1. Authentication & Session Management
+Scope: Single-user credential login, salted password hash verification, signed session cookie (HttpOnly, SameSite, Secure when served over HTTPS), and logout.
+
+Acceptance Criteria:
+
+Visiting any protected route while unauthenticated redirects to the login screen without exposing item titles, text, or file metadata.
+
+Submitting valid credentials sets a session cookie and loads the feed; submitting invalid credentials rejects access with a clear error message.
+
+Clicking Logout clears the session cookie and immediately blocks subsequent requests until re-authenticated.
+
+2. Unified Chronological Feed & Item Types
+Scope: Single-column list ordered newest-first displaying Snippet, Note, and File entries with type badges, optional title/label, timestamp, and file size (for files).
+
+Acceptance Criteria:
+
+Newly created snippets, notes, and uploaded files appear at the top of the list immediately after creation without manual full-page reloads.
+
+Snippets render in a wrapped monospace block; notes render as readable text; files display original filename, size, and a download action.
+
+Refreshing the page or logging in on a smartphone/laptop shows the exact same persisted list.
+
+3. Search & Type Filtering
+Scope: Keyword search across titles, filenames, and text content, combined with a type filter (All, Snippets, Notes, Files).
+
+Acceptance Criteria:
+
+Typing a search term filters the displayed list to matching items across titles, filenames, and text bodies.
+
+Selecting a specific type (Snippets, Notes, or Files) shows only items of that type; combining search + filter narrows results accurately.
+
+Clearing search and resetting the filter to All restores the full list.
+
+4. Quick Copy, Download & Delete
+Scope: One-click clipboard copy for text items, direct file download with original filename preserved, and permanent deletion with confirmation.
+
+Acceptance Criteria:
+
+Clicking Copy on a snippet or note copies the exact plain text to the clipboard and shows brief visual confirmation (e.g., "Copied").
+
+Clicking Download on a file downloads the decrypted file with its original filename intact and valid contents (verifiable on keys/configs/archives).
+
+Clicking Delete prompts for confirmation and, upon confirmation, removes the item from the UI, database, and underlying blob storage so it does not reappear after refresh.
+
+5. Encryption at Rest & Mobile-Friendly UI
+Scope: Authenticated encryption at rest (e.g., AES-256-GCM) for text payloads and uploaded files, path-traversal-safe file storage, and a responsive layout for desktop and mobile viewports.
+
+Acceptance Criteria:
+
+Inspecting the database and storage directory on disk confirms text content and uploaded file blobs are encrypted rather than stored in plaintext.
+
+Attempting a crafted filename with path traversal sequences (e.g., ../../etc/passwd) is sanitized so files only write/read within the designated storage directory.
+
+On a ~375px mobile viewport, forms, buttons, badges, and long text/keys wrap cleanly without horizontal page overflow or cramped tap targets.
+
+Phase 2: v2 Roadmap (Speed, Lifecycle Hygiene & Convenience)
+Goal: Reduce friction for frequent cross-device transfers and add lifecycle controls so sensitive credentials (SSH keys, kubeconfig files) do not linger longer than intended.
+
+1. Item Expiration / TTL & Auto-Cleanup
+Scope: Optional expiration preset per item at creation time (e.g., Never, 1 Hour, 24 Hours, 7 Days) plus automatic background/on-access purge of expired records and encrypted blobs.
+
+Acceptance Criteria:
+
+Creating an item with a TTL displays its expiration status/countdown and automatically hides/deletes it once expired.
+
+Expired file blobs are removed from disk as well as from the database index.
+
+Items created with Never remain persisted until manually deleted.
+
+2. Browser Paste Upload (Text & Images)
+Scope: Support Ctrl+V / Cmd+V (and mobile paste) directly in the UI to auto-populate text or upload pasted images as files.
+
+Acceptance Criteria:
+
+Pasting text into the composer populates the text area cleanly; pasting an image from the clipboard stages or uploads it as a valid image file with a generated or user-supplied name.
+
+Pasted items appear in the unified feed just like manually typed or file-picker uploads.
+
+3. Inline Image Thumbnails & Quick Preview
+Scope: Optional inline preview for common image formats (PNG, JPEG, WEBP, GIF) inside the feed while keeping non-image files (.pem, .key, config, .yaml, .zip) strictly download-only.
+
+Acceptance Criteria:
+
+Uploaded images render a compact preview inside their feed card with X-Content-Type-Options: nosniff enforced.
+
+Non-image files and raw key/config files never attempt inline script/HTML execution or noisy rendering.
+
+4. Multi-Device Quality-of-Life (PWA & Metadata Polish)
+Scope: Web App Manifest / mobile home-screen icon support ("Add to Home Screen") and optional quick-relabel/pinning for frequently used notes or configs.
+
+Acceptance Criteria:
+
+Adding the web app to a mobile home screen launches it cleanly in a standalone app window with a proper icon and title.
+
+Pinning or editing a title updates the item metadata immediately without altering its encrypted payload.

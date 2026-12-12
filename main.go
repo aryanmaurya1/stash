@@ -1,0 +1,278 @@
+package main
+
+import (
+	"embed"
+	"fmt"
+	"html/template"
+	"io/fs"
+	"log"
+	"mime"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+//go:embed templates/*.html static/*
+var assets embed.FS
+
+type App struct {
+	store *Store
+	auth  *Auth
+	tpl   *template.Template
+	max   int64
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func humanSize(n int64) string {
+	const u = 1024
+	if n < u {
+		return fmt.Sprintf("%d B", n)
+	}
+	f, units := float64(n), []string{"KB", "MB", "GB", "TB"}
+	i := -1
+	for f >= u && i < len(units)-1 {
+		f /= u
+		i++
+	}
+	return fmt.Sprintf("%.1f %s", f, units[i])
+}
+
+func ago(t time.Time) string {
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "just now"
+	case d < time.Hour:
+		return fmt.Sprintf("%d min ago", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d hr ago", int(d.Hours()))
+	case d < 30*24*time.Hour:
+		return fmt.Sprintf("%d d ago", int(d.Hours()/24))
+	}
+	return t.Format("2 Jan 2006")
+}
+
+func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error) {
+	enc, mac := deriveKeys(secret)
+	st, err := NewStore(dataDir, enc)
+	if err != nil {
+		return nil, err
+	}
+	tpl, err := template.New("").Funcs(template.FuncMap{
+		"size": humanSize, "ago": ago,
+		"stamp": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
+	}).ParseFS(assets, "templates/*.html")
+	if err != nil {
+		return nil, err
+	}
+	return &App{store: st, auth: NewAuth(user, pwHash, mac), tpl: tpl, max: maxUpload}, nil
+}
+
+func (a *App) routes() http.Handler {
+	mux := http.NewServeMux()
+	sub, _ := fs.Sub(assets, "static")
+	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
+	mux.HandleFunc("GET /login", a.loginPage)
+	mux.HandleFunc("POST /login", a.loginPost)
+	mux.HandleFunc("POST /logout", a.auth.Require(a.auth.Logout))
+	mux.HandleFunc("GET /{$}", a.auth.Require(a.feed))
+	mux.HandleFunc("POST /items", a.auth.Require(a.create))
+	mux.HandleFunc("GET /items/{id}/download", a.auth.Require(a.download))
+	mux.HandleFunc("POST /items/{id}/delete", a.auth.Require(a.delete))
+	return secureHeaders(mux)
+}
+
+func secureHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("X-Frame-Options", "DENY")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		h.Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
+	if a.auth.loggedIn(r) {
+		http.Redirect(w, r, "/", http.StatusSeeOther)
+		return
+	}
+	a.tpl.ExecuteTemplate(w, "login.html", map[string]any{})
+}
+
+func (a *App) loginPost(w http.ResponseWriter, r *http.Request) {
+	a.auth.Login(w, r, func(msg string) {
+		a.tpl.ExecuteTemplate(w, "login.html", map[string]any{"Error": msg})
+	})
+}
+
+func (a *App) feed(w http.ResponseWriter, r *http.Request) {
+	typ, q := r.URL.Query().Get("type"), r.URL.Query().Get("q")
+	items, err := a.store.List(typ, q)
+	if err != nil {
+		log.Println("list:", err)
+		http.Error(w, "internal error", 500)
+		return
+	}
+	all, sn, no, fi := a.store.Counts()
+	data := map[string]any{
+		"Items": items, "Type": typ, "Q": q, "User": a.auth.user,
+		"All": all, "Snippets": sn, "Notes": no, "Files": fi,
+	}
+	name := "index.html"
+	if r.URL.Query().Get("partial") == "1" {
+		name = "feed"
+	}
+	if err := a.tpl.ExecuteTemplate(w, name, data); err != nil {
+		log.Println("render:", err)
+	}
+}
+
+func (a *App) create(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, a.max+1<<20)
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		http.Error(w, "request too large or malformed", http.StatusRequestEntityTooLarge)
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	typ := r.FormValue("type")
+	title := strings.TrimSpace(r.FormValue("title"))
+	if len(title) > 200 {
+		title = title[:200]
+	}
+	var err error
+	switch typ {
+	case TypeSnippet, TypeNote:
+		body := r.FormValue("body")
+		if strings.TrimSpace(body) == "" {
+			http.Error(w, "text is empty", http.StatusBadRequest)
+			return
+		}
+		_, err = a.store.AddText(typ, title, body)
+	case TypeFile:
+		f, hdr, ferr := r.FormFile("file")
+		if ferr != nil {
+			http.Error(w, "no file selected", http.StatusBadRequest)
+			return
+		}
+		defer f.Close()
+		if hdr.Size > a.max {
+			http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
+			return
+		}
+		_, err = a.store.AddFile(title, hdr.Filename, f)
+	default:
+		http.Error(w, "bad type", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		log.Println("create:", err)
+		http.Error(w, "internal error", 500)
+		return
+	}
+	if r.Header.Get("X-Requested-With") != "" {
+		w.WriteHeader(http.StatusCreated)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (a *App) item(w http.ResponseWriter, r *http.Request) *Item {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err == nil {
+		var it *Item
+		if it, err = a.store.Get(id); err == nil {
+			return it
+		}
+	}
+	http.NotFound(w, r)
+	return nil
+}
+
+func (a *App) download(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	if it.Type != TypeFile {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := a.store.ReadFile(it)
+	if err != nil {
+		log.Println("read file:", err)
+		http.Error(w, "file unavailable", 500)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Filename}))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	w.Write(data)
+}
+
+func (a *App) delete(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	if err := a.store.Delete(it.ID); err != nil {
+		log.Println("delete:", err)
+		http.Error(w, "internal error", 500)
+		return
+	}
+	if r.Header.Get("X-Requested-With") != "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func main() {
+	if len(os.Args) == 3 && os.Args[1] == "-hash" {
+		h, err := hashPassword(os.Args[2])
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(h)
+		return
+	}
+	dataDir := env("STASH_DATA", "data")
+	user := env("STASH_USER", "admin")
+	secret := os.Getenv("STASH_SECRET")
+	if len(secret) < 16 {
+		log.Fatal("STASH_SECRET must be set (>=16 chars); e.g. a long random string")
+	}
+	pwHash := os.Getenv("STASH_PASSWORD_HASH")
+	if pwHash == "" {
+		pw := os.Getenv("STASH_PASSWORD")
+		if pw == "" {
+			log.Fatal("set STASH_PASSWORD or STASH_PASSWORD_HASH (generate with: stash -hash)")
+		}
+		var err error
+		if pwHash, err = hashPassword(pw); err != nil {
+			log.Fatal(err)
+		}
+	}
+	maxMB, _ := strconv.ParseInt(env("STASH_MAX_UPLOAD_MB", "100"), 10, 64)
+	app, err := newApp(dataDir, user, pwHash, secret, maxMB<<20)
+	if err != nil {
+		log.Fatal(err)
+	}
+	addr := env("STASH_ADDR", "127.0.0.1:8080")
+	srv := &http.Server{Addr: addr, Handler: app.routes(),
+		ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 5 * time.Minute, IdleTimeout: 2 * time.Minute}
+	log.Println("stash listening on", addr)
+	log.Fatal(srv.ListenAndServe())
+}

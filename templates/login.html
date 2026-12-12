@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stash – Sign in</title>
+<link rel="stylesheet" href="/static/style.css">
+</head><body class="center">
+<form class="card login" method="post" action="/login">
+  <h1>Stash 🔒</h1>
+  {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+  <label>Username <input name="username" autocomplete="username" required autofocus></label>
+  <label>Password <input type="password" name="password" autocomplete="current-password" required></label>
+  <button class="btn primary" type="submit">Sign in</button>
+</form>
+</body></html>

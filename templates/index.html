@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Stash</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/app.js" defer></script>
+</head><body>
+<header class="top">
+  <div><h1>Stash 🔒</h1><p class="muted">Signed in as {{.User}} · AES-256-GCM encrypted</p></div>
+  <form method="post" action="/logout"><button class="btn" type="submit">Logout</button></form>
+</header>
+<main>
+  <section class="card">
+    <h2>Add to stash</h2>
+    <form id="add" method="post" action="/items" enctype="multipart/form-data">
+      <div class="row">
+        <select name="type" id="type" aria-label="Type">
+          <option value="snippet">Snippet</option>
+          <option value="note">Note</option>
+          <option value="file">File</option>
+        </select>
+        <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
+      </div>
+      <textarea name="body" id="body" rows="5" placeholder="Paste text, a command, a key…"></textarea>
+      <input type="file" name="file" id="file" hidden>
+      <p class="error" id="msg" role="alert" hidden></p>
+      <button class="btn primary" type="submit">Save</button>
+    </form>
+  </section>
+
+  <section class="filters">
+    <input type="search" id="q" value="{{.Q}}" placeholder="Search title, filename, or text…" aria-label="Search">
+    <div id="tabs">{{template "tabs" .}}</div>
+  </section>
+
+  <div id="feed">{{template "feed" .}}</div>
+</main>
+</body></html>
+
+{{define "tabs"}}
+<a class="chip{{if eq .Type ""}} on{{end}}" data-type="" href="/">All ({{.All}})</a>
+<a class="chip{{if eq .Type "snippet"}} on{{end}}" data-type="snippet" href="/?type=snippet">Snippets ({{.Snippets}})</a>
+<a class="chip{{if eq .Type "note"}} on{{end}}" data-type="note" href="/?type=note">Notes ({{.Notes}})</a>
+<a class="chip{{if eq .Type "file"}} on{{end}}" data-type="file" href="/?type=file">Files ({{.Files}})</a>
+{{end}}
+
+{{define "feed"}}
+{{range .Items}}
+<article class="card item" data-id="{{.ID}}">
+  <div class="head">
+    <span class="badge {{.Type}}">{{.Type}}</span>
+    <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>
+  </div>
+  <p class="muted" title="{{stamp .CreatedAt}}">{{ago .CreatedAt}}{{if eq .Type "file"}} · {{size .Size}}{{end}}</p>
+  {{if eq .Type "snippet"}}<pre class="code">{{.Body}}</pre>{{end}}
+  {{if eq .Type "note"}}<div class="note">{{.Body}}</div>{{end}}
+  <div class="actions">
+    {{if eq .Type "file"}}
+      <a class="btn" href="/items/{{.ID}}/download">Download ({{size .Size}})</a>
+    {{else}}
+      <button class="btn copy" type="button">Copy</button>
+    {{end}}
+    <button class="btn danger del" type="button" data-id="{{.ID}}">Delete</button>
+  </div>
+</article>
+{{else}}
+<p class="muted empty">{{if or .Q .Type}}No matching items.{{else}}Nothing stashed yet.{{end}}</p>
+{{end}}
+{{end}}
