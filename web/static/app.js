@@ -82,10 +82,33 @@
     } else setFiles(e.dataTransfer.files);
   });
 
+  const HINTS = {
+    snippet: ["Plain text · encrypted at rest", "Paste text, a command, a key…"],
+    note: ["Markdown supported · encrypted at rest", "Write a Markdown note…"],
+    file: ["Files & folders (zipped) · encrypted at rest", ""],
+  };
+
   function syncForm() {
-    const isFile = $("#type").value === "file";
+    const val = $("#type").value;
+    const isFile = val === "file";
     $("#body").hidden = isFile;
     $("#drop").hidden = !isFile;
+    const [hint, ph] = HINTS[val] || HINTS.snippet;
+    if ($("#typeHint")) $("#typeHint").textContent = hint;
+    if (ph) $("#body").placeholder = ph;
+    document.querySelectorAll("#typeSeg .seg-btn").forEach((b) => {
+      const on = b.dataset.val === val;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-selected", on ? "true" : "false");
+    });
+  }
+  if ($("#typeSeg")) {
+    $("#typeSeg").addEventListener("click", (e) => {
+      const btn = e.target.closest(".seg-btn");
+      if (!btn) return;
+      $("#type").value = btn.dataset.val;
+      syncForm();
+    });
   }
   $("#type").addEventListener("change", syncForm);
   syncForm();
@@ -153,7 +176,8 @@
       try { await navigator.clipboard.writeText(text); }
       catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
       copy.textContent = "Copied ✓";
-      setTimeout(() => (copy.textContent = "Copy"), 1500);
+      copy.classList.add("copied");
+      setTimeout(() => { copy.textContent = "Copy"; copy.classList.remove("copied"); }, 1500);
       return;
     }
     const del = e.target.closest(".del");

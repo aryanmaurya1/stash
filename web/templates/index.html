@@ -6,42 +6,70 @@
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 </head><body>
-<header class="top">
-  <div><h1>Stash 🔒</h1><p class="muted">Signed in as {{.User}} · AES-256-GCM encrypted</p></div>
-  <form method="post" action="/logout"><button class="btn" type="submit">Logout</button></form>
-</header>
-<main>
-  <section class="card">
-    <h2>Add to stash</h2>
-    <form id="add" method="post" action="/items" enctype="multipart/form-data">
-      <div class="row">
-        <select name="type" id="type" aria-label="Type">
-          <option value="snippet">Snippet</option>
-          <option value="note">Note (Markdown)</option>
-          <option value="file">File</option>
-        </select>
-        <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
+<header class="top-wrap">
+  <div class="top">
+    <div class="brand">
+      <span class="logo" aria-hidden="true">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+      </span>
+      <div>
+        <div class="brand-row">
+          <h1>Stash</h1>
+          <span class="enc-pill">AES-256-GCM</span>
+        </div>
+        <p class="muted">Signed in as <strong>{{.User}}</strong></p>
       </div>
-      <textarea name="body" id="body" rows="5" placeholder="Paste text, a command, a key…"></textarea>
+    </div>
+    <form method="post" action="/logout"><button class="btn ghost" type="submit">Logout</button></form>
+  </div>
+</header>
+
+<main>
+  <section class="card composer">
+    <div class="composer-head">
+      <h2>Add to stash</h2>
+      <div class="seg" id="typeSeg" role="tablist" aria-label="Item type">
+        <button type="button" class="seg-btn on" data-val="snippet" role="tab" aria-selected="true">Snippet</button>
+        <button type="button" class="seg-btn" data-val="note" role="tab" aria-selected="false">Note</button>
+        <button type="button" class="seg-btn" data-val="file" role="tab" aria-selected="false">File</button>
+      </div>
+    </div>
+    <form id="add" method="post" action="/items" enctype="multipart/form-data">
+      <select name="type" id="type" aria-label="Type" hidden>
+        <option value="snippet">Snippet</option>
+        <option value="note">Note (Markdown)</option>
+        <option value="file">File</option>
+      </select>
+      <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
+      <textarea name="body" id="body" rows="4" placeholder="Paste text, a command, a key…"></textarea>
       <div id="drop" class="drop" hidden>
+        <div class="drop-icon" aria-hidden="true">
+          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+        </div>
         <p>Drag &amp; drop files or a folder here</p>
         <div class="actions">
           <button class="btn" type="button" id="pickFiles">Choose files</button>
           <button class="btn" type="button" id="pickFolder">Choose folder</button>
         </div>
         <ul id="sel" class="sel muted"></ul>
-        <button class="btn" type="button" id="clear" hidden>Clear selection</button>
+        <button class="btn ghost sm" type="button" id="clear" hidden>Clear selection</button>
         <input type="file" id="fileInput" multiple hidden>
         <input type="file" id="dirInput" webkitdirectory hidden>
       </div>
       <progress id="prog" max="1" value="0" hidden></progress>
       <p class="error" id="msg" role="alert" hidden></p>
-      <button class="btn primary" type="submit">Save</button>
+      <div class="composer-foot">
+        <span class="hint muted" id="typeHint">Plain text · encrypted at rest</span>
+        <button class="btn primary" type="submit">Save to stash</button>
+      </div>
     </form>
   </section>
 
   <section class="filters">
-    <input type="search" id="q" value="{{.Q}}" placeholder="Search title, filename, or text…" aria-label="Search">
+    <div class="search-box">
+      <svg class="search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+      <input type="search" id="q" value="{{.Q}}" placeholder="Search title, filename, or text…" aria-label="Search">
+    </div>
     <div id="tabs">{{template "tabs" .}}</div>
   </section>
 
@@ -50,20 +78,22 @@
 </body></html>
 
 {{define "tabs"}}
-<a class="chip{{if eq .Type ""}} on{{end}}" data-type="" href="/">All ({{.All}})</a>
-<a class="chip{{if eq .Type "snippet"}} on{{end}}" data-type="snippet" href="/?type=snippet">Snippets ({{.Snippets}})</a>
-<a class="chip{{if eq .Type "note"}} on{{end}}" data-type="note" href="/?type=note">Notes ({{.Notes}})</a>
-<a class="chip{{if eq .Type "file"}} on{{end}}" data-type="file" href="/?type=file">Files ({{.Files}})</a>
+<a class="chip{{if eq .Type ""}} on{{end}}" data-type="" href="/">All <span class="cnt">{{.All}}</span></a>
+<a class="chip{{if eq .Type "snippet"}} on{{end}}" data-type="snippet" href="/?type=snippet">Snippets <span class="cnt">{{.Snippets}}</span></a>
+<a class="chip{{if eq .Type "note"}} on{{end}}" data-type="note" href="/?type=note">Notes <span class="cnt">{{.Notes}}</span></a>
+<a class="chip{{if eq .Type "file"}} on{{end}}" data-type="file" href="/?type=file">Files <span class="cnt">{{.Files}}</span></a>
 {{end}}
 
 {{define "feed"}}
 {{range .Items}}
 <article class="card item" data-id="{{.ID}}"{{if ne .Type "file"}} data-raw="{{.Body}}"{{end}}>
-  <div class="head">
-    <span class="badge {{.Type}}">{{.Type}}</span>
-    <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>
+  <div class="item-top">
+    <div class="head">
+      <span class="badge {{.Type}}">{{.Type}}</span>
+      <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>
+    </div>
+    <span class="meta muted" title="{{stamp .CreatedAt}}">{{ago .CreatedAt}}{{if eq .Type "file"}} · {{size .Size}}{{end}}</span>
   </div>
-  <p class="muted" title="{{stamp .CreatedAt}}">{{ago .CreatedAt}}{{if eq .Type "file"}} · {{size .Size}}{{end}}</p>
   {{if eq .Type "snippet"}}<pre class="code">{{.Body}}</pre>{{end}}
   {{if eq .Type "note"}}<div class="note md">{{md .Body}}</div>{{end}}
   {{if eq .Type "file"}}
@@ -73,14 +103,19 @@
   {{end}}
   <div class="actions">
     {{if eq .Type "file"}}
-      <a class="btn" href="/items/{{.ID}}/download">Download{{if hasSuffix .Filename ".zip"}} (zip){{end}} ({{size .Size}})</a>
+      <a class="btn sm" href="/items/{{.ID}}/download">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        Download{{if hasSuffix .Filename ".zip"}} (zip){{end}} · {{size .Size}}
+      </a>
     {{else}}
-      <button class="btn copy" type="button">Copy</button>
+      <button class="btn sm copy" type="button">Copy</button>
     {{end}}
-    <button class="btn danger del" type="button" data-id="{{.ID}}">Delete</button>
+    <button class="btn sm danger del" type="button" data-id="{{.ID}}">Delete</button>
   </div>
 </article>
 {{else}}
-<p class="muted empty">{{if or .Q .Type}}No matching items.{{else}}Nothing stashed yet.{{end}}</p>
+<div class="card empty-state">
+  <p class="muted">{{if or .Q .Type}}No matching items found.{{else}}Your stash is empty. Add a snippet, note, or file above.{{end}}</p>
+</div>
 {{end}}
 {{end}}
