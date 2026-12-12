@@ -66,6 +66,11 @@
   <p class="muted" title="{{stamp .CreatedAt}}">{{ago .CreatedAt}}{{if eq .Type "file"}} · {{size .Size}}{{end}}</p>
   {{if eq .Type "snippet"}}<pre class="code">{{.Body}}</pre>{{end}}
   {{if eq .Type "note"}}<div class="note md">{{md .Body}}</div>{{end}}
+  {{if eq .Type "file"}}
+    {{$kind := mediaKind .Filename}}
+    {{if eq $kind "image"}}<div class="thumb"><a href="/items/{{.ID}}/preview" target="_blank" rel="noopener"><img src="/items/{{.ID}}/preview" alt="{{.Filename}}" loading="lazy"></a></div>{{end}}
+    {{if eq $kind "video"}}<div class="thumb"><video src="/items/{{.ID}}/preview" controls preload="metadata" playsinline></video></div>{{end}}
+  {{end}}
   <div class="actions">
     {{if eq .Type "file"}}
       <a class="btn" href="/items/{{.ID}}/download">Download{{if hasSuffix .Filename ".zip"}} (zip){{end}} ({{size .Size}})</a>

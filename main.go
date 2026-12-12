@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -91,6 +92,7 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error)
 	}
 	tpl, err := template.New("").Funcs(template.FuncMap{
 		"md": renderMarkdown, "size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
+		"mediaKind": mediaKind,
 		"stamp": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
 	}).ParseFS(assets, "web/templates/*.html")
 	if err != nil {
@@ -109,6 +111,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /{$}", a.auth.Require(a.feed))
 	mux.HandleFunc("POST /items", a.auth.Require(a.create))
 	mux.HandleFunc("GET /items/{id}/download", a.auth.Require(a.download))
+	mux.HandleFunc("GET /items/{id}/preview", a.auth.Require(a.preview))
 	mux.HandleFunc("POST /items/{id}/delete", a.auth.Require(a.delete))
 	return secureHeaders(mux)
 }
@@ -303,6 +306,40 @@ func (a *App) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Filename}))
 	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
 	w.Write(data)
+}
+
+func mediaKind(filename string) string {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico":
+		return "image"
+	case ".mp4", ".webm", ".mov", ".m4v", ".ogv":
+		return "video"
+	default:
+		return ""
+	}
+}
+
+func (a *App) preview(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	if it.Type != TypeFile || mediaKind(it.Filename) == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, err := a.store.ReadFile(it)
+	if err != nil {
+		log.Println("read file:", err)
+		http.Error(w, "file unavailable", 500)
+		return
+	}
+	if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(it.Filename))); ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": it.Filename}))
+	w.Header().Set("Cache-Control", "private, max-age=3600")
+	http.ServeContent(w, r, it.Filename, it.CreatedAt, bytes.NewReader(data))
 }
 
 func (a *App) delete(w http.ResponseWriter, r *http.Request) {
