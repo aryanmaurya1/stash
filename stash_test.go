@@ -3,6 +3,9 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -426,8 +429,8 @@ func TestEditAndPreview(t *testing.T) {
 	if w := do(srv, c, "POST", "/items/2/edit", []byte(rf.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 {
 		t.Fatal("edit file title", w.Code)
 	}
-	if w := do(srv, c, "GET", "/", nil, ""); !strings.Contains(w.Body.String(), "Renamed Log") || !strings.Contains(w.Body.String(), `data-src="/items/2/preview"`) || !strings.Contains(w.Body.String(), `<audio src="/items/3/preview"`) {
-		t.Fatal("expected renamed file, text preview, and audio preview in feed")
+	if w := do(srv, c, "GET", "/", nil, ""); !strings.Contains(w.Body.String(), "Renamed Log") || !strings.Contains(w.Body.String(), `data-src="/items/2/preview"`) || !strings.Contains(w.Body.String(), `class="btn ico copy" type="button" data-src="/items/2/preview"`) || !strings.Contains(w.Body.String(), `<audio src="/items/3/preview"`) {
+		t.Fatal("expected renamed file, text preview, copy button, and audio preview in feed")
 	}
 
 	// text preview
@@ -515,5 +518,141 @@ func TestSecurityHeadersAndPlaceholders(t *testing.T) {
 	}
 	if !isPlaceholder("<your-password>") || !isPlaceholder("<long-random-string-at-least-16-chars>") || isPlaceholder("real-secret-value-1234") {
 		t.Fatal("isPlaceholder check failed")
+	}
+}
+
+func TestLegacyMigration(t *testing.T) {
+	dir := t.TempDir()
+	secret := "0123456789abcdef-legacy-secret"
+	legacyKey := deriveLegacyEncKey(secret)
+
+	// Seed a store with legacy HMAC-encrypted text items and a legacy blob file (no AAD, no stream header).
+	encKey, _ := deriveKeys(secret)
+	st, err := NewStore(dir, encKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBody, err := seal(legacyKey, []byte("legacy-snippet-body"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO items(type,title,size,body_enc,created_at) VALUES(?,?,?,?,?)`,
+		TypeSnippet, "Old Snippet", len("legacy-snippet-body"), legacyBody, 1700000000); err != nil {
+		t.Fatal(err)
+	}
+	legacySecret, err := seal(legacyKey, []byte("legacy-api-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO items(type,title,size,body_enc,created_at) VALUES(?,?,?,?,?)`,
+		TypeSecret, "Old Secret", len("legacy-api-key"), legacySecret, 1700000001); err != nil {
+		t.Fatal(err)
+	}
+	oldBlobName := "legacyoldblob0001.bin"
+	oldBlobPath := filepath.Join(dir, "blobs", oldBlobName)
+	legacyFileEnc, err := seal(legacyKey, []byte("LEGACY-FILE-PAYLOAD"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldBlobPath, legacyFileEnc, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`INSERT INTO items(type,title,filename,size,blob_name,created_at) VALUES(?,?,?,?,?,?)`,
+		TypeFile, "Old File", "old.txt", len("LEGACY-FILE-PAYLOAD"), oldBlobName, 1700000002); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	// Booting newApp must automatically decrypt, re-encrypt, and delete old blob files.
+	h, _ := hashPassword("pw")
+	app, err := newApp(dir, "admin", h, secret, 1<<20, "")
+	if err != nil {
+		t.Fatalf("newApp failed during migration: %v", err)
+	}
+	defer app.store.Close()
+
+	// Old blob file must be deleted.
+	if _, err := os.Stat(oldBlobPath); !os.IsNotExist(err) {
+		t.Fatalf("expected old legacy blob %s to be deleted", oldBlobPath)
+	}
+
+	// All items must list & decrypt cleanly under the new HKDF + AAD format.
+	items, _, err := app.store.List("", "", 50, 0)
+	if err != nil || len(items) != 3 {
+		t.Fatalf("list after migration: len=%d err=%v", len(items), err)
+	}
+	srv := app.routes()
+	c := login(t, srv)
+	if w := do(srv, c, "GET", "/", nil, ""); w.Code != 200 || !strings.Contains(w.Body.String(), "legacy-snippet-body") {
+		t.Fatalf("feed after migration: code=%d", w.Code)
+	}
+	if w := do(srv, c, "GET", "/items/2/body", nil, ""); w.Code != 200 || w.Body.String() != "legacy-api-key" {
+		t.Fatalf("secret body after migration: code=%d body=%q", w.Code, w.Body.String())
+	}
+	if w := do(srv, c, "GET", "/items/3/download", nil, ""); w.Code != 200 || w.Body.String() != "LEGACY-FILE-PAYLOAD" {
+		t.Fatalf("file download after migration: code=%d body=%q", w.Code, w.Body.String())
+	}
+
+	// Re-running migration must be a no-op (idempotent).
+	nt, nf, err := app.store.MigrateLegacy(legacyKey)
+	if err != nil || nt != 0 || nf != 0 {
+		t.Fatalf("expected idempotent 0/0 migration, got %d/%d err=%v", nt, nf, err)
+	}
+}
+
+func TestImageThumbnail(t *testing.T) {
+	a, dir := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	// Generate a 1200x800 PNG image
+	img := image.NewRGBA(image.Rect(0, 0, 1200, 800))
+	for y := 0; y < 800; y++ {
+		for x := 0; x < 1200; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: uint8(x % 256), G: uint8(y % 256), B: 180, A: 255})
+		}
+	}
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatal(err)
+	}
+
+	b, ct := form(map[string]string{"type": "file", "title": "Photo"}, "photo.png", pngBuf.Bytes())
+	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+		t.Fatal("upload image", w.Code)
+	}
+
+	// Feed should render /thumb for <img> and /preview for full-res link
+	feed := do(srv, c, "GET", "/", nil, "").Body.String()
+	if !strings.Contains(feed, `src="/items/1/thumb"`) || !strings.Contains(feed, `href="/items/1/preview"`) {
+		t.Fatal("expected /thumb img and /preview link in feed")
+	}
+
+	// Request thumbnail
+	tw := do(srv, c, "GET", "/items/1/thumb", nil, "")
+	if tw.Code != 200 || tw.Header().Get("Content-Type") != "image/jpeg" || tw.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("thumb response: code=%d ct=%q cc=%q", tw.Code, tw.Header().Get("Content-Type"), tw.Header().Get("Cache-Control"))
+	}
+	dec, _, err := image.Decode(bytes.NewReader(tw.Body.Bytes()))
+	if err != nil {
+		t.Fatalf("decode thumb jpeg: %v", err)
+	}
+	if dec.Bounds().Dx() != 480 || dec.Bounds().Dy() != 320 {
+		t.Fatalf("unexpected thumb dimensions: %dx%d (want 480x320)", dec.Bounds().Dx(), dec.Bounds().Dy())
+	}
+
+	// Encrypted thumbnail file should exist on disk alongside blob
+	blobs, _ := os.ReadDir(filepath.Join(dir, "blobs"))
+	if len(blobs) != 2 {
+		t.Fatalf("expected blob + encrypted thumb on disk, got %d files", len(blobs))
+	}
+
+	// Deleting the item must delete both the blob and its cached thumbnail
+	if w := do(srv, c, "POST", "/items/1/delete", nil, ""); w.Code != 303 {
+		t.Fatal("delete", w.Code)
+	}
+	blobs, _ = os.ReadDir(filepath.Join(dir, "blobs"))
+	if len(blobs) != 0 {
+		t.Fatalf("expected 0 blobs after delete, got %d", len(blobs))
 	}
 }

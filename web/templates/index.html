@@ -2,7 +2,12 @@
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#090a0d">
 <title>Stash — Encrypted Vault</title>
+<link rel="icon" type="image/svg+xml" href="/static/icon.svg">
+<link rel="icon" type="image/png" href="/static/icon.png">
+<link rel="apple-touch-icon" href="/static/icon.png">
+<link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 </head><body>
@@ -125,7 +130,7 @@
   {{if eq .Type "secret"}}<pre class="code secret-val" data-masked="1">••••••••••••••••</pre>{{end}}
   {{if eq .Type "file"}}
     {{$kind := mediaKind .Filename}}
-    {{if eq $kind "image"}}<div class="thumb"><a href="/items/{{.ID}}/preview" target="_blank" rel="noopener"><img src="/items/{{.ID}}/preview" alt="{{.Filename}}" loading="lazy"></a></div>{{end}}
+    {{if eq $kind "image"}}<div class="thumb"><a href="/items/{{.ID}}/preview" target="_blank" rel="noopener"><img src="/items/{{.ID}}/thumb" alt="{{.Filename}}" loading="lazy" decoding="async"></a></div>{{end}}
     {{if eq $kind "video"}}<div class="thumb"><video src="/items/{{.ID}}/preview" controls preload="metadata" playsinline></video></div>{{end}}
     {{if eq $kind "audio"}}<div class="thumb"><audio src="/items/{{.ID}}/preview" controls preload="metadata"></audio></div>{{end}}
     {{if eq $kind "text"}}<details class="text-prev" data-src="/items/{{.ID}}/preview"><summary>Preview text</summary><pre class="code">Loading…</pre></details>{{end}}
@@ -136,6 +141,7 @@
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
         <span>Download · {{size .Size}}</span>
       </a>
+      {{if eq (mediaKind .Filename) "text"}}<button class="btn ico copy" type="button" data-src="/items/{{.ID}}/preview" title="Copy text" aria-label="Copy text"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>{{end}}
     {{else}}
       {{if eq .Type "secret"}}<button class="btn ico reveal" type="button" title="Reveal" aria-label="Reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>{{end}}
       <button class="btn ico copy" type="button" title="Copy" aria-label="Copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>

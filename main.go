@@ -98,6 +98,12 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64, trustedProxy 
 	if err != nil {
 		return nil, err
 	}
+	if nText, nFiles, err := st.MigrateLegacy(deriveLegacyEncKey(secret)); err != nil {
+		st.Close()
+		return nil, fmt.Errorf("legacy migration: %w", err)
+	} else if nText > 0 || nFiles > 0 {
+		log.Printf("migrated %d text items and %d file blobs to new encryption format (old blobs removed)", nText, nFiles)
+	}
 	tpl, err := template.New("").Funcs(template.FuncMap{
 		"md": renderMarkdown, "size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
 		"mediaKind": mediaKind,
@@ -114,6 +120,9 @@ func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
 	sub, _ := fs.Sub(assets, "web/static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, sub, "icon.svg")
+	})
 	mux.HandleFunc("GET /login", a.loginPage)
 	mux.HandleFunc("POST /login", a.loginPost)
 	mux.HandleFunc("POST /logout", a.auth.Require(a.auth.Logout))
@@ -122,6 +131,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("GET /items/{id}/body", a.auth.Require(a.itemBody))
 	mux.HandleFunc("GET /items/{id}/download", a.auth.Require(a.download))
 	mux.HandleFunc("GET /items/{id}/preview", a.auth.Require(a.preview))
+	mux.HandleFunc("GET /items/{id}/thumb", a.auth.Require(a.thumb))
 	mux.HandleFunc("POST /items/{id}/edit", a.auth.Require(a.edit))
 	mux.HandleFunc("POST /items/{id}/pin", a.auth.Require(a.pin))
 	mux.HandleFunc("POST /items/{id}/delete", a.auth.Require(a.delete))
@@ -439,6 +449,33 @@ func (a *App) preview(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": it.Filename}))
 	// Preserve Cache-Control: no-store set by secureHeaders so decrypted previews are not cached on disk.
 	http.ServeContent(w, r, it.Filename, it.CreatedAt, rc)
+}
+
+func (a *App) thumb(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	kind, ct := previewMIME(it.Filename)
+	if it.Type != TypeFile || kind != "image" || ct == "" {
+		http.NotFound(w, r)
+		return
+	}
+	data, ok, err := a.store.GetOrCreateThumb(it)
+	if err != nil {
+		log.Println("thumb:", err)
+		http.Error(w, "thumbnail unavailable", 500)
+		return
+	}
+	if !ok {
+		// Unsupported image format for stdlib decode (e.g. webp/avif/ico): fall back to full preview.
+		a.preview(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "image/jpeg")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": "thumb.jpg"}))
+	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+	_, _ = w.Write(data)
 }
 
 func (a *App) edit(w http.ResponseWriter, r *http.Request) {

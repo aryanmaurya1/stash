@@ -268,16 +268,24 @@
     }
     const copy = e.target.closest(".copy");
     if (copy) {
-      const card = copy.closest(".item");
-      const text = await fetchRaw(card);
-      if (text === null) return;
+      let text;
+      if (copy.dataset.src) {
+        const r = await fetch(copy.dataset.src, { headers: XHR });
+        if (r.status === 401) return (location.href = "/login");
+        if (!r.ok) { notify("Failed to copy"); return; }
+        text = await r.text();
+      } else {
+        const card = copy.closest(".item");
+        text = await fetchRaw(card);
+        if (text === null) return;
+      }
       try { await navigator.clipboard.writeText(text); }
       catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
       copy.innerHTML = ICO.check;
       copy.title = "Copied";
       copy.classList.add("copied");
       notify("Copied to clipboard");
-      setTimeout(() => { copy.innerHTML = ICO.copy; copy.title = "Copy"; copy.classList.remove("copied"); }, 1500);
+      setTimeout(() => { copy.innerHTML = ICO.copy; copy.title = copy.dataset.src ? "Copy text" : "Copy"; copy.classList.remove("copied"); }, 1500);
       return;
     }
     const pin = e.target.closest(".pin");

@@ -85,6 +85,121 @@ func NewStore(dataDir string, key []byte) (*Store, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// MigrateLegacy decrypts any text items and file blobs encrypted with the legacy
+// HMAC-derived key (without AAD / streaming), re-encrypts them with the current
+// HKDF key + AAD + chunked stream format, updates SQLite, and deletes old blob files.
+func (s *Store) MigrateLegacy(legacyKey []byte) (migratedText, migratedFiles int, err error) {
+	type rowData struct {
+		id       int64
+		typ      string
+		enc      []byte
+		blobName string
+	}
+	rows, err := s.db.Query(`SELECT id, type, body_enc, blob_name FROM items`)
+	if err != nil {
+		return 0, 0, err
+	}
+	var list []rowData
+	for rows.Next() {
+		var r rowData
+		if err := rows.Scan(&r.id, &r.typ, &r.enc, &r.blobName); err != nil {
+			rows.Close()
+			return 0, 0, err
+		}
+		list = append(list, r)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return 0, 0, err
+	}
+	rows.Close()
+
+	for _, r := range list {
+		if r.typ != TypeFile && len(r.enc) > 0 {
+			if _, err := openWithAAD(s.key, r.enc, itemAAD(r.id, r.typ)); err == nil {
+				continue // already migrated
+			}
+			pt, err := open(legacyKey, r.enc)
+			if err != nil {
+				pt, err = open(s.key, r.enc)
+				if err != nil {
+					return migratedText, migratedFiles, fmt.Errorf("migrate item %d: %w", r.id, err)
+				}
+			}
+			newEnc, err := sealWithAAD(s.key, pt, itemAAD(r.id, r.typ))
+			if err != nil {
+				return migratedText, migratedFiles, fmt.Errorf("reseal item %d: %w", r.id, err)
+			}
+			if _, err := s.db.Exec(`UPDATE items SET body_enc=? WHERE id=?`, newEnc, r.id); err != nil {
+				return migratedText, migratedFiles, fmt.Errorf("update item %d: %w", r.id, err)
+			}
+			migratedText++
+			continue
+		}
+
+		if r.typ == TypeFile && r.blobName != "" {
+			oldPath, err := s.blobPath(r.blobName)
+			if err != nil {
+				return migratedText, migratedFiles, fmt.Errorf("blob path item %d: %w", r.id, err)
+			}
+			f, err := os.Open(oldPath)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return migratedText, migratedFiles, fmt.Errorf("open blob item %d: %w", r.id, err)
+			}
+			var magic [len(streamMagic)]byte
+			n, _ := io.ReadFull(f, magic[:])
+			if n == len(streamMagic) && string(magic[:]) == streamMagic {
+				f.Close()
+				continue // already migrated to chunked stream format
+			}
+			if _, err := f.Seek(0, io.SeekStart); err != nil {
+				f.Close()
+				return migratedText, migratedFiles, err
+			}
+			enc, err := io.ReadAll(f)
+			f.Close()
+			if err != nil {
+				return migratedText, migratedFiles, fmt.Errorf("read blob item %d: %w", r.id, err)
+			}
+			pt, err := open(legacyKey, enc)
+			if err != nil {
+				pt, err = open(s.key, enc)
+				if err != nil {
+					return migratedText, migratedFiles, fmt.Errorf("decrypt legacy blob item %d: %w", r.id, err)
+				}
+			}
+			newName := randomName()
+			newPath, err := s.blobPath(newName)
+			if err != nil {
+				return migratedText, migratedFiles, err
+			}
+			nf, err := os.OpenFile(newPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+			if err != nil {
+				return migratedText, migratedFiles, err
+			}
+			size, serr := sealStream(s.key, blobAAD(newName), nf, bytes.NewReader(pt))
+			cerr := nf.Close()
+			if serr != nil || cerr != nil {
+				os.Remove(newPath)
+				if serr != nil {
+					return migratedText, migratedFiles, fmt.Errorf("reseal blob item %d: %w", r.id, serr)
+				}
+				return migratedText, migratedFiles, cerr
+			}
+			if _, err := s.db.Exec(`UPDATE items SET blob_name=?, size=? WHERE id=?`, newName, size, r.id); err != nil {
+				os.Remove(newPath)
+				return migratedText, migratedFiles, fmt.Errorf("update blob item %d: %w", r.id, err)
+			}
+			_ = os.Remove(oldPath)
+			migratedFiles++
+		}
+	}
+	return migratedText, migratedFiles, nil
+}
+
 // Session persistence for server-side revocable sessions.
 func (s *Store) CreateSession(idHash, user string, exp time.Time) error {
 	now := time.Now().Unix()
@@ -377,6 +492,45 @@ func (s *Store) ReadFile(it *Item) ([]byte, error) {
 	return io.ReadAll(rc)
 }
 
+func thumbAAD(blobName string) []byte {
+	return []byte("thumb:" + blobName)
+}
+
+func (s *Store) thumbPath(blobName string) (string, error) {
+	if _, err := s.blobPath(blobName); err != nil {
+		return "", err
+	}
+	return filepath.Join(s.blobDir, "thumb_"+blobName), nil
+}
+
+// GetOrCreateThumb returns a cached, AES-GCM encrypted low-quality JPEG thumbnail for an image item,
+// generating and persisting it on first access. Returns (nil, false, nil) if the image format
+// cannot be decoded by stdlib (caller should fall back to preview).
+func (s *Store) GetOrCreateThumb(it *Item) ([]byte, bool, error) {
+	tp, err := s.thumbPath(it.BlobName)
+	if err != nil {
+		return nil, false, err
+	}
+	if enc, err := os.ReadFile(tp); err == nil {
+		if pt, oerr := openWithAAD(s.key, enc, thumbAAD(it.BlobName)); oerr == nil {
+			return pt, true, nil
+		}
+	}
+	rc, _, err := s.OpenFile(it)
+	if err != nil {
+		return nil, false, err
+	}
+	jpegBytes, ok, err := makeThumbnail(rc)
+	rc.Close()
+	if err != nil || !ok {
+		return nil, ok, err
+	}
+	if enc, err := sealWithAAD(s.key, jpegBytes, thumbAAD(it.BlobName)); err == nil {
+		_ = os.WriteFile(tp, enc, 0o600)
+	}
+	return jpegBytes, true, nil
+}
+
 func (s *Store) Update(id int64, title, body string) error {
 	it, err := s.Get(id)
 	if err != nil {
@@ -417,6 +571,9 @@ func (s *Store) Delete(id int64) error {
 			if err := os.Remove(p); err != nil && !os.IsNotExist(err) {
 				return err
 			}
+		}
+		if tp, err := s.thumbPath(it.BlobName); err == nil {
+			_ = os.Remove(tp)
 		}
 	}
 	_, err = s.db.Exec(`DELETE FROM items WHERE id=?`, id)

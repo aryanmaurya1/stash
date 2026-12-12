@@ -4,6 +4,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
@@ -37,6 +38,13 @@ func deriveKeys(secret string) (encKey, macKey []byte) {
 		panic("hkdf mac: " + err.Error())
 	}
 	return encKey, macKey
+}
+
+// deriveLegacyEncKey derives the pre-HKDF AES key (HMAC-SHA256) used to migrate legacy items and blobs.
+func deriveLegacyEncKey(secret string) []byte {
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("stash-enc-v1"))
+	return m.Sum(nil)
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
