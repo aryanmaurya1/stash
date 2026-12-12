@@ -1,0 +1,23 @@
+[Unit]
+Description=Stash (encrypted snippet/note/file stash)
+After=network.target
+
+[Service]
+User=stash
+Group=stash
+EnvironmentFile=/etc/stash.env
+Environment=STASH_ADDR=127.0.0.1:8080
+Environment=STASH_DATA=/var/lib/stash
+ExecStart=/usr/local/bin/stash
+Restart=on-failure
+RestartSec=3
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/stash
+
+[Install]
+WantedBy=multi-user.target

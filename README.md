@@ -46,3 +46,21 @@ docker run -d -p 8080:8080 -v stash-data:/data \
   -e STASH_SECRET='<long-random-string>' -e STASH_PASSWORD='<your-password>' stash
 ```
 Data (SQLite DB and encrypted blobs) lives in the `/data` volume.
+
+## Deploy to a Debian VPS (systemd + Caddy)
+Files are in [deploy/](deploy/). On your machine, build and upload:
+```
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/stash-linux-amd64 .
+scp dist/stash-linux-amd64 user@vps:/tmp/stash
+scp -r deploy user@vps:~/
+```
+On the VPS (point your domain's DNS A record at it first):
+```
+cd ~/deploy && chmod +x install.sh
+./install.sh stash.example.com      # first run creates /etc/stash.env and starts the service
+sudo nano /etc/stash.env            # set STASH_SECRET and STASH_PASSWORD
+sudo systemctl restart stash
+```
+Useful commands: `journalctl -u stash -f`, `sudo systemctl status stash`, `sudo systemctl restart stash`.
+To update, upload the new binary to `/tmp/stash`, then `sudo install -m 755 /tmp/stash /usr/local/bin/stash && sudo systemctl restart stash`.
+Back up `/var/lib/stash` and keep a copy of `STASH_SECRET` (data can't be decrypted without it).
