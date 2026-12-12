@@ -16,6 +16,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/renderer/html"
 )
 
 //go:embed web
@@ -26,6 +30,21 @@ type App struct {
 	auth  *Auth
 	tpl   *template.Template
 	max   int64
+}
+
+var markdown = goldmark.New(
+	goldmark.WithExtensions(extension.GFM),
+	goldmark.WithRendererOptions(html.WithHardWraps()), // raw HTML is escaped, unsafe URLs are filtered
+)
+
+// renderMarkdown converts note text to HTML. Raw HTML in the input is not
+// passed through (goldmark default), so the output is safe to embed.
+func renderMarkdown(s string) template.HTML {
+	var b bytes.Buffer
+	if err := markdown.Convert([]byte(s), &b); err != nil {
+		return template.HTML(template.HTMLEscapeString(s))
+	}
+	return template.HTML(b.String())
 }
 
 func env(k, def string) string {
@@ -71,7 +90,7 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error)
 		return nil, err
 	}
 	tpl, err := template.New("").Funcs(template.FuncMap{
-		"size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
+		"md": renderMarkdown, "size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
 		"stamp": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
 	}).ParseFS(assets, "web/templates/*.html")
 	if err != nil {

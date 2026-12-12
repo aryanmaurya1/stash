@@ -149,7 +149,7 @@
     const copy = e.target.closest(".copy");
     if (copy) {
       const card = copy.closest(".item");
-      const text = (card.querySelector("pre.code, .note")).textContent;
+      const text = card.dataset.raw;
       try { await navigator.clipboard.writeText(text); }
       catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
       copy.textContent = "Copied ✓";

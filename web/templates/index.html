@@ -17,7 +17,7 @@
       <div class="row">
         <select name="type" id="type" aria-label="Type">
           <option value="snippet">Snippet</option>
-          <option value="note">Note</option>
+          <option value="note">Note (Markdown)</option>
           <option value="file">File</option>
         </select>
         <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
@@ -58,14 +58,14 @@
 
 {{define "feed"}}
 {{range .Items}}
-<article class="card item" data-id="{{.ID}}">
+<article class="card item" data-id="{{.ID}}"{{if ne .Type "file"}} data-raw="{{.Body}}"{{end}}>
   <div class="head">
     <span class="badge {{.Type}}">{{.Type}}</span>
     <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>
   </div>
   <p class="muted" title="{{stamp .CreatedAt}}">{{ago .CreatedAt}}{{if eq .Type "file"}} · {{size .Size}}{{end}}</p>
   {{if eq .Type "snippet"}}<pre class="code">{{.Body}}</pre>{{end}}
-  {{if eq .Type "note"}}<div class="note">{{.Body}}</div>{{end}}
+  {{if eq .Type "note"}}<div class="note md">{{md .Body}}</div>{{end}}
   <div class="actions">
     {{if eq .Type "file"}}
       <a class="btn" href="/items/{{.ID}}/download">Download{{if hasSuffix .Filename ".zip"}} (zip){{end}} ({{size .Size}})</a>
