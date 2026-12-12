@@ -23,7 +23,18 @@
         <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
       </div>
       <textarea name="body" id="body" rows="5" placeholder="Paste text, a command, a key…"></textarea>
-      <input type="file" name="file" id="file" hidden>
+      <div id="drop" class="drop" hidden>
+        <p>Drag &amp; drop files or a folder here</p>
+        <div class="actions">
+          <button class="btn" type="button" id="pickFiles">Choose files</button>
+          <button class="btn" type="button" id="pickFolder">Choose folder</button>
+        </div>
+        <ul id="sel" class="sel muted"></ul>
+        <button class="btn" type="button" id="clear" hidden>Clear selection</button>
+        <input type="file" id="fileInput" multiple hidden>
+        <input type="file" id="dirInput" webkitdirectory hidden>
+      </div>
+      <progress id="prog" max="1" value="0" hidden></progress>
       <p class="error" id="msg" role="alert" hidden></p>
       <button class="btn primary" type="submit">Save</button>
     </form>
@@ -57,7 +68,7 @@
   {{if eq .Type "note"}}<div class="note">{{.Body}}</div>{{end}}
   <div class="actions">
     {{if eq .Type "file"}}
-      <a class="btn" href="/items/{{.ID}}/download">Download ({{size .Size}})</a>
+      <a class="btn" href="/items/{{.ID}}/download">Download{{if hasSuffix .Filename ".zip"}} (zip){{end}} ({{size .Size}})</a>
     {{else}}
       <button class="btn copy" type="button">Copy</button>
     {{end}}

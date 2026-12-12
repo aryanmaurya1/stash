@@ -85,6 +85,21 @@ func sanitizeFilename(name string) string {
 	return name
 }
 
+// sanitizeZipPath makes a client-supplied relative path safe for a zip entry
+// (no absolute paths, no "..", forward slashes only). Returns "" if unusable.
+func sanitizeZipPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	var parts []string
+	for _, s := range strings.Split(p, "/") {
+		s = strings.TrimSpace(unsafeChars.ReplaceAllString(s, "_"))
+		if s == "" || s == "." || s == ".." {
+			continue
+		}
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "/")
+}
+
 func randomName() string {
 	b := make([]byte, 16)
 	rand.Read(b)

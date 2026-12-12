@@ -1,9 +1,13 @@
 package main
 
 import (
+	"archive/zip"
+	"bytes"
 	"embed"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"io/fs"
 	"log"
 	"mime"
@@ -67,7 +71,7 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error)
 		return nil, err
 	}
 	tpl, err := template.New("").Funcs(template.FuncMap{
-		"size": humanSize, "ago": ago,
+		"size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
 		"stamp": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
 	}).ParseFS(assets, "templates/*.html")
 	if err != nil {
@@ -173,6 +177,11 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		_, err = a.store.AddFile(title, hdr.Filename, f)
+	case "folder":
+		err = a.createFolder(w, r, title)
+		if err == errHandled {
+			return
+		}
 	default:
 		http.Error(w, "bad type", http.StatusBadRequest)
 		return
@@ -187,6 +196,61 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+var errHandled = errors.New("handled")
+
+const maxFolderFiles = 10000
+
+// createFolder zips uploaded folder contents (files + relative paths) into one
+// stored file item named "<folder>.zip".
+func (a *App) createFolder(w http.ResponseWriter, r *http.Request, title string) error {
+	if r.MultipartForm == nil {
+		http.Error(w, "bad request", 400)
+		return errHandled
+	}
+	files, paths := r.MultipartForm.File["files"], r.MultipartForm.Value["paths"]
+	if len(files) == 0 || len(files) != len(paths) || len(files) > maxFolderFiles {
+		http.Error(w, "invalid folder upload", 400)
+		return errHandled
+	}
+	var total int64
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	seen := map[string]bool{}
+	for i, fh := range files {
+		total += fh.Size
+		if total > a.max {
+			http.Error(w, "folder too large", http.StatusRequestEntityTooLarge)
+			return errHandled
+		}
+		name := sanitizeZipPath(paths[i])
+		if name == "" || seen[name] {
+			continue
+		}
+		seen[name] = true
+		src, err := fh.Open()
+		if err != nil {
+			return err
+		}
+		dst, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Now()})
+		if err == nil {
+			_, err = io.Copy(dst, src)
+		}
+		src.Close()
+		if err != nil {
+			return err
+		}
+	}
+	if err := zw.Close(); err != nil {
+		return err
+	}
+	root := sanitizeFilename(r.FormValue("name"))
+	if root == "file" {
+		root = "folder"
+	}
+	_, err := a.store.AddFile(title, root+".zip", &buf)
+	return err
 }
 
 func (a *App) item(w http.ResponseWriter, r *http.Request) *Item {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"mime/multipart"
 	"net/http"
@@ -189,5 +190,39 @@ func TestCSRF(t *testing.T) {
 	srv.ServeHTTP(w, r)
 	if w.Code != 403 {
 		t.Fatal("cross-origin accepted", w.Code)
+	}
+}
+
+func TestFolderUpload(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+	var b bytes.Buffer
+	m := multipart.NewWriter(&b)
+	m.WriteField("type", "folder")
+	m.WriteField("name", "proj")
+	for p, content := range map[string]string{"proj/a.txt": "AAA", "proj/sub/b.txt": "BBB", "../../evil.txt": "EEE"} {
+		m.WriteField("paths", p)
+		fw, _ := m.CreateFormFile("files", "x")
+		fw.Write([]byte(content))
+	}
+	m.Close()
+	if w := do(srv, c, "POST", "/items", b.Bytes(), m.FormDataContentType()); w.Code != 303 {
+		t.Fatal("folder create", w.Code, w.Body.String())
+	}
+	w := do(srv, c, "GET", "/items/1/download", nil, "")
+	if !strings.Contains(w.Header().Get("Content-Disposition"), "proj.zip") {
+		t.Fatal(w.Header())
+	}
+	zr, err := zip.NewReader(bytes.NewReader(w.Body.Bytes()), int64(w.Body.Len()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range zr.File {
+		got[f.Name] = true
+	}
+	if !got["proj/a.txt"] || !got["proj/sub/b.txt"] || !got["evil.txt"] || len(got) != 3 {
+		t.Fatal("zip entries", got)
 	}
 }

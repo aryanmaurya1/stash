@@ -33,3 +33,11 @@ pre.code{margin:10px 0 0;padding:10px;background:#0a0f1f;border-radius:8px;white
 .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .empty{text-align:center;padding:32px 0}
 @media(max-width:480px){.row{grid-template-columns:1fr}.actions .btn{flex:1}}
+.drop{border:2px dashed var(--line);border-radius:12px;padding:16px;text-align:center;display:grid;gap:10px;justify-items:center;transition:.15s}
+.drop[hidden]{display:none}
+.drop.over{border-color:var(--acc);background:#16264d}
+.drop.has{border-style:solid}
+.drop p{margin:0;color:var(--mut)}
+.drop .actions{margin:0;justify-content:center}
+.sel{list-style:none;margin:0;padding:0}
+progress{width:100%;height:8px}
