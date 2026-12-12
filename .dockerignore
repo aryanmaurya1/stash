@@ -1,0 +1,7 @@
+.git
+data/
+*.exe
+run.ps1
+run.sh
+docs/
+.env

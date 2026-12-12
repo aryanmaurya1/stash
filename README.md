@@ -38,3 +38,11 @@ docs/          PRD and implementation plan
 
 ## Test
 `go test ./...`
+
+## Docker
+```
+docker build -t stash .
+docker run -d -p 8080:8080 -v stash-data:/data \
+  -e STASH_SECRET='<long-random-string>' -e STASH_PASSWORD='<your-password>' stash
+```
+Data (SQLite DB and encrypted blobs) lives in the `/data` volume.
