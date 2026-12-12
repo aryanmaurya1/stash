@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"bufio"
 	"bytes"
 	"embed"
 	"errors"
@@ -33,6 +34,8 @@ type App struct {
 	max   int64
 }
 
+const defaultPageSize = 50
+
 var markdown = goldmark.New(
 	goldmark.WithExtensions(extension.GFM),
 	goldmark.WithRendererOptions(html.WithHardWraps()), // raw HTML is escaped, unsafe URLs are filtered
@@ -53,6 +56,11 @@ func env(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func isPlaceholder(v string) bool {
+	s := strings.TrimSpace(v)
+	return len(s) >= 2 && strings.HasPrefix(s, "<") && strings.HasSuffix(s, ">")
 }
 
 func humanSize(n int64) string {
@@ -84,7 +92,7 @@ func ago(t time.Time) string {
 	return t.Format("2 Jan 2006")
 }
 
-func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error) {
+func newApp(dataDir, user, pwHash, secret string, maxUpload int64, trustedProxy string) (*App, error) {
 	enc, mac := deriveKeys(secret)
 	st, err := NewStore(dataDir, enc)
 	if err != nil {
@@ -93,12 +101,13 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error)
 	tpl, err := template.New("").Funcs(template.FuncMap{
 		"md": renderMarkdown, "size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
 		"mediaKind": mediaKind,
-		"stamp": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
+		"stamp":     func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
 	}).ParseFS(assets, "web/templates/*.html")
 	if err != nil {
+		st.Close()
 		return nil, err
 	}
-	return &App{store: st, auth: NewAuth(user, pwHash, mac), tpl: tpl, max: maxUpload}, nil
+	return &App{store: st, auth: NewAuth(user, pwHash, mac, st, trustedProxy), tpl: tpl, max: maxUpload}, nil
 }
 
 func (a *App) routes() http.Handler {
@@ -110,6 +119,7 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("POST /logout", a.auth.Require(a.auth.Logout))
 	mux.HandleFunc("GET /{$}", a.auth.Require(a.feed))
 	mux.HandleFunc("POST /items", a.auth.Require(a.create))
+	mux.HandleFunc("GET /items/{id}/body", a.auth.Require(a.itemBody))
 	mux.HandleFunc("GET /items/{id}/download", a.auth.Require(a.download))
 	mux.HandleFunc("GET /items/{id}/preview", a.auth.Require(a.preview))
 	mux.HandleFunc("POST /items/{id}/edit", a.auth.Require(a.edit))
@@ -124,7 +134,7 @@ func secureHeaders(next http.Handler) http.Handler {
 		h.Set("X-Content-Type-Options", "nosniff")
 		h.Set("X-Frame-Options", "DENY")
 		h.Set("Referrer-Policy", "same-origin")
-		h.Set("Content-Security-Policy", "default-src 'self'; frame-ancestors 'none'")
+		h.Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
 		h.Set("Cache-Control", "no-store")
 		next.ServeHTTP(w, r)
 	})
@@ -146,7 +156,26 @@ func (a *App) loginPost(w http.ResponseWriter, r *http.Request) {
 
 func (a *App) feed(w http.ResponseWriter, r *http.Request) {
 	typ, q := r.URL.Query().Get("type"), r.URL.Query().Get("q")
-	items, err := a.store.List(typ, q)
+	partial := r.URL.Query().Get("partial")
+
+	if partial == "tabs" {
+		all, sn, no, fi, sec := a.store.Counts()
+		data := map[string]any{
+			"Type": typ, "All": all, "Snippets": sn, "Notes": no, "Files": fi, "Secrets": sec,
+		}
+		if err := a.tpl.ExecuteTemplate(w, "tabs", data); err != nil {
+			log.Println("render tabs:", err)
+		}
+		return
+	}
+
+	page := 1
+	if p, err := strconv.Atoi(r.URL.Query().Get("page")); err == nil && p > 1 {
+		page = p
+	}
+	offset := (page - 1) * defaultPageSize
+
+	items, hasMore, err := a.store.List(typ, q, defaultPageSize, offset)
 	if err != nil {
 		log.Println("list:", err)
 		http.Error(w, "internal error", 500)
@@ -156,9 +185,10 @@ func (a *App) feed(w http.ResponseWriter, r *http.Request) {
 	data := map[string]any{
 		"Items": items, "Type": typ, "Q": q, "User": a.auth.user,
 		"All": all, "Snippets": sn, "Notes": no, "Files": fi, "Secrets": sec,
+		"Page": page, "PrevPage": page - 1, "NextPage": page + 1, "HasMore": hasMore,
 	}
 	name := "index.html"
-	if r.URL.Query().Get("partial") == "1" {
+	if partial == "1" {
 		name = "feed"
 	}
 	if err := a.tpl.ExecuteTemplate(w, name, data); err != nil {
@@ -176,10 +206,7 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 		defer r.MultipartForm.RemoveAll()
 	}
 	typ := r.FormValue("type")
-	title := strings.TrimSpace(r.FormValue("title"))
-	if len(title) > 200 {
-		title = title[:200]
-	}
+	title := truncateRunes(strings.TrimSpace(r.FormValue("title")), 200)
 	var err error
 	switch typ {
 	case TypeSnippet, TypeNote, TypeSecret:
@@ -227,7 +254,7 @@ var errHandled = errors.New("handled")
 const maxFolderFiles = 10000
 
 // createFolder zips uploaded folder contents (files + relative paths) into one
-// stored file item named "<folder>.zip".
+// stored file item named "<folder>.zip" using a private temporary file to avoid OOM.
 func (a *App) createFolder(w http.ResponseWriter, r *http.Request, title string) error {
 	if r.MultipartForm == nil {
 		http.Error(w, "bad request", 400)
@@ -238,13 +265,23 @@ func (a *App) createFolder(w http.ResponseWriter, r *http.Request, title string)
 		http.Error(w, "invalid folder upload", 400)
 		return errHandled
 	}
+	tmp, err := os.CreateTemp("", "stash-zip-*.zip")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer func() {
+		tmp.Close()
+		os.Remove(tmpName)
+	}()
+
 	var total int64
-	var buf bytes.Buffer
-	zw := zip.NewWriter(&buf)
+	zw := zip.NewWriter(tmp)
 	seen := map[string]bool{}
 	for i, fh := range files {
 		total += fh.Size
 		if total > a.max {
+			zw.Close()
 			http.Error(w, "folder too large", http.StatusRequestEntityTooLarge)
 			return errHandled
 		}
@@ -255,6 +292,7 @@ func (a *App) createFolder(w http.ResponseWriter, r *http.Request, title string)
 		seen[name] = true
 		src, err := fh.Open()
 		if err != nil {
+			zw.Close()
 			return err
 		}
 		dst, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Now()})
@@ -263,17 +301,21 @@ func (a *App) createFolder(w http.ResponseWriter, r *http.Request, title string)
 		}
 		src.Close()
 		if err != nil {
+			zw.Close()
 			return err
 		}
 	}
 	if err := zw.Close(); err != nil {
 		return err
 	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
 	root := sanitizeFilename(r.FormValue("name"))
 	if root == "file" {
 		root = "folder"
 	}
-	_, err := a.store.AddFile(title, root+".zip", &buf)
+	_, err = a.store.AddFile(title, root+".zip", tmp)
 	return err
 }
 
@@ -289,6 +331,21 @@ func (a *App) item(w http.ResponseWriter, r *http.Request) *Item {
 	return nil
 }
 
+// itemBody returns the decrypted plaintext body for non-file items (including secrets) on demand.
+func (a *App) itemBody(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	if it.Type == TypeFile {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = io.WriteString(w, it.Body)
+}
+
 func (a *App) download(w http.ResponseWriter, r *http.Request) {
 	it := a.item(w, r)
 	if it == nil {
@@ -298,31 +355,67 @@ func (a *App) download(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := a.store.ReadFile(it)
+	rc, size, err := a.store.OpenFile(it)
 	if err != nil {
-		log.Println("read file:", err)
+		log.Println("open file:", err)
 		http.Error(w, "file unavailable", 500)
 		return
 	}
+	defer rc.Close()
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Filename}))
-	w.Header().Set("Content-Length", strconv.Itoa(len(data)))
-	w.Write(data)
+	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	_, _ = io.Copy(w, rc)
+}
+
+// previewMIME maps every previewable file extension to its UI kind and an explicit,
+// hardcoded safe MIME type so http.ServeContent never falls back to HTML sniffing.
+func previewMIME(filename string) (kind, contentType string) {
+	switch strings.ToLower(filepath.Ext(filename)) {
+	case ".png":
+		return "image", "image/png"
+	case ".jpg", ".jpeg":
+		return "image", "image/jpeg"
+	case ".gif":
+		return "image", "image/gif"
+	case ".webp":
+		return "image", "image/webp"
+	case ".avif":
+		return "image", "image/avif"
+	case ".bmp":
+		return "image", "image/bmp"
+	case ".ico":
+		return "image", "image/x-icon"
+	case ".mp4", ".m4v":
+		return "video", "video/mp4"
+	case ".webm":
+		return "video", "video/webm"
+	case ".mov":
+		return "video", "video/quicktime"
+	case ".ogv":
+		return "video", "video/ogg"
+	case ".mp3":
+		return "audio", "audio/mpeg"
+	case ".wav":
+		return "audio", "audio/wav"
+	case ".ogg", ".opus":
+		return "audio", "audio/ogg"
+	case ".m4a":
+		return "audio", "audio/mp4"
+	case ".flac":
+		return "audio", "audio/flac"
+	case ".aac":
+		return "audio", "audio/aac"
+	case ".txt", ".md", ".json", ".log", ".csv", ".yaml", ".yml", ".toml", ".ini", ".sh", ".ps1", ".xml", ".env":
+		return "text", "text/plain; charset=utf-8"
+	default:
+		return "", ""
+	}
 }
 
 func mediaKind(filename string) string {
-	switch strings.ToLower(filepath.Ext(filename)) {
-	case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".bmp", ".ico":
-		return "image"
-	case ".mp4", ".webm", ".mov", ".m4v", ".ogv":
-		return "video"
-	case ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus":
-		return "audio"
-	case ".txt", ".md", ".json", ".log", ".csv", ".yaml", ".yml", ".toml", ".ini", ".sh", ".ps1", ".xml", ".env":
-		return "text"
-	default:
-		return ""
-	}
+	kind, _ := previewMIME(filename)
+	return kind
 }
 
 func (a *App) preview(w http.ResponseWriter, r *http.Request) {
@@ -330,25 +423,22 @@ func (a *App) preview(w http.ResponseWriter, r *http.Request) {
 	if it == nil {
 		return
 	}
-	kind := mediaKind(it.Filename)
-	if it.Type != TypeFile || kind == "" {
+	kind, ct := previewMIME(it.Filename)
+	if it.Type != TypeFile || kind == "" || ct == "" {
 		http.NotFound(w, r)
 		return
 	}
-	data, err := a.store.ReadFile(it)
+	rc, _, err := a.store.OpenFile(it)
 	if err != nil {
-		log.Println("read file:", err)
+		log.Println("open file:", err)
 		http.Error(w, "file unavailable", 500)
 		return
 	}
-	if kind == "text" {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-	} else if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(it.Filename))); ct != "" {
-		w.Header().Set("Content-Type", ct)
-	}
+	defer rc.Close()
+	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": it.Filename}))
-	w.Header().Set("Cache-Control", "private, max-age=3600")
-	http.ServeContent(w, r, it.Filename, it.CreatedAt, bytes.NewReader(data))
+	// Preserve Cache-Control: no-store set by secureHeaders so decrypted previews are not cached on disk.
+	http.ServeContent(w, r, it.Filename, it.CreatedAt, rc)
 }
 
 func (a *App) edit(w http.ResponseWriter, r *http.Request) {
@@ -356,14 +446,12 @@ func (a *App) edit(w http.ResponseWriter, r *http.Request) {
 	if it == nil {
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, a.max+1<<20)
 	if err := r.ParseForm(); err != nil {
 		http.Error(w, "bad form", 400)
 		return
 	}
-	title := strings.TrimSpace(r.FormValue("title"))
-	if len(title) > 200 {
-		title = title[:200]
-	}
+	title := truncateRunes(strings.TrimSpace(r.FormValue("title")), 200)
 	body := r.FormValue("body")
 	if it.Type != TypeFile && strings.TrimSpace(body) == "" {
 		http.Error(w, "Body is required", 400)
@@ -415,34 +503,59 @@ func (a *App) delete(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func main() {
-	if len(os.Args) == 3 && os.Args[1] == "-hash" {
-		h, err := hashPassword(os.Args[2])
-		if err != nil {
+func runHashCLI() {
+	var pw string
+	if len(os.Args) == 3 {
+		fmt.Fprintln(os.Stderr, "warning: passing password as a CLI argument exposes it in shell history and process lists; pipe via stdin instead")
+		pw = os.Args[2]
+	} else {
+		if fi, err := os.Stdin.Stat(); err == nil && (fi.Mode()&os.ModeCharDevice) != 0 {
+			fmt.Fprint(os.Stderr, "Password: ")
+		}
+		line, err := bufio.NewReader(os.Stdin).ReadString('\n')
+		if err != nil && err != io.EOF {
 			log.Fatal(err)
 		}
-		fmt.Println(h)
+		pw = strings.TrimRight(line, "\r\n")
+	}
+	if pw == "" {
+		log.Fatal("password must not be empty")
+	}
+	h, err := hashPassword(pw)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Println(h)
+}
+
+func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "-hash" {
+		runHashCLI()
 		return
 	}
 	dataDir := env("STASH_DATA", "data")
 	user := env("STASH_USER", "admin")
 	secret := os.Getenv("STASH_SECRET")
-	if len(secret) < 16 {
-		log.Fatal("STASH_SECRET must be set (>=16 chars); e.g. a long random string")
+	if len(secret) < 16 || isPlaceholder(secret) {
+		log.Fatal("STASH_SECRET must be set to a non-placeholder secret (>=16 chars); e.g. openssl rand -hex 32")
 	}
 	pwHash := os.Getenv("STASH_PASSWORD_HASH")
 	if pwHash == "" {
 		pw := os.Getenv("STASH_PASSWORD")
-		if pw == "" {
-			log.Fatal("set STASH_PASSWORD or STASH_PASSWORD_HASH (generate with: stash -hash)")
+		if pw == "" || isPlaceholder(pw) {
+			log.Fatal("set a non-placeholder STASH_PASSWORD or STASH_PASSWORD_HASH (generate with: stash -hash)")
 		}
 		var err error
 		if pwHash, err = hashPassword(pw); err != nil {
 			log.Fatal(err)
 		}
 	}
-	maxMB, _ := strconv.ParseInt(env("STASH_MAX_UPLOAD_MB", "100"), 10, 64)
-	app, err := newApp(dataDir, user, pwHash, secret, maxMB<<20)
+	maxMB, err := strconv.ParseInt(env("STASH_MAX_UPLOAD_MB", "100"), 10, 64)
+	if err != nil || maxMB <= 0 {
+		log.Fatal("STASH_MAX_UPLOAD_MB must be a positive integer")
+	}
+	trustedProxy := os.Getenv("STASH_TRUSTED_PROXY")
+	app, err := newApp(dataDir, user, pwHash, secret, maxMB<<20, trustedProxy)
 	if err != nil {
 		log.Fatal(err)
 	}

@@ -1,6 +1,7 @@
 (() => {
   const $ = (s) => document.querySelector(s);
-  const state = { type: new URLSearchParams(location.search).get("type") || "" };
+  const qs = new URLSearchParams(location.search);
+  const state = { type: qs.get("type") || "", page: Math.max(1, parseInt(qs.get("page") || "1", 10) || 1) };
   const XHR = { "X-Requested-With": "stash" };
 
   function url(partial) {
@@ -8,19 +9,29 @@
     if (state.type) p.set("type", state.type);
     const q = $("#q").value.trim();
     if (q) p.set("q", q);
-    if (partial) p.set("partial", "1");
-    return "/?" + p;
+    if (state.page > 1 && partial !== "tabs") p.set("page", String(state.page));
+    if (partial) p.set("partial", String(partial));
+    const s = p.toString();
+    return s ? "/?" + s : "/";
   }
 
   async function refresh() {
-    const r = await fetch(url(true), { headers: XHR });
-    if (r.status === 401) return (location.href = "/login");
+    const [r, tabs] = await Promise.all([
+      fetch(url("1"), { headers: XHR }),
+      fetch(url("tabs"), { headers: XHR }),
+    ]);
+    if (r.status === 401 || tabs.status === 401) return (location.href = "/login");
     $("#feed").innerHTML = await r.text();
-    // tabs (counts) come from the full page
-    const full = await fetch(url(false), { headers: XHR });
-    const doc = new DOMParser().parseFromString(await full.text(), "text/html");
-    $("#tabs").innerHTML = doc.querySelector("#tabs").innerHTML;
+    if (tabs.ok) $("#tabs").innerHTML = await tabs.text();
     history.replaceState(null, "", url(false));
+  }
+
+  async function fetchRaw(card) {
+    if (card.dataset.raw !== undefined) return card.dataset.raw;
+    const r = await fetch(`/items/${card.dataset.id}/body`, { headers: XHR });
+    if (r.status === 401) { location.href = "/login"; return null; }
+    if (!r.ok) return null;
+    return await r.text();
   }
 
   // ---- file / folder selection ----
@@ -139,13 +150,14 @@
   }
 
   let timer;
-  $("#q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(refresh, 200); });
+  $("#q").addEventListener("input", () => { state.page = 1; clearTimeout(timer); timer = setTimeout(refresh, 200); });
 
   $("#tabs").addEventListener("click", (e) => {
     const a = e.target.closest("a.chip");
     if (!a) return;
     e.preventDefault();
     state.type = a.dataset.type;
+    state.page = 1;
     refresh();
   });
 
@@ -191,12 +203,25 @@
   };
 
   $("#feed").addEventListener("click", async (e) => {
+    const pager = e.target.closest(".pager a[data-page]");
+    if (pager) {
+      e.preventDefault();
+      state.page = Math.max(1, parseInt(pager.dataset.page, 10) || 1);
+      refresh();
+      return;
+    }
     const reveal = e.target.closest(".reveal");
     if (reveal) {
       const card = reveal.closest(".item");
       const pre = card.querySelector(".secret-val");
       const masked = pre.dataset.masked === "1";
-      pre.textContent = masked ? (card.dataset.raw || "") : "••••••••••••••••";
+      if (masked) {
+        const raw = await fetchRaw(card);
+        if (raw === null) return;
+        pre.textContent = raw;
+      } else {
+        pre.textContent = "••••••••••••••••";
+      }
       pre.dataset.masked = masked ? "0" : "1";
       reveal.innerHTML = masked ? ICO.eyeOff : ICO.eye;
       reveal.title = reveal.ariaLabel = masked ? "Hide" : "Reveal";
@@ -206,7 +231,8 @@
     const copy = e.target.closest(".copy");
     if (copy) {
       const card = copy.closest(".item");
-      const text = card.dataset.raw;
+      const text = await fetchRaw(card);
+      if (text === null) return;
       try { await navigator.clipboard.writeText(text); }
       catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
       copy.innerHTML = ICO.check;
@@ -226,6 +252,12 @@
     if (edit) {
       const card = edit.closest(".item");
       if (card.querySelector(".edit-form")) return;
+      let initialBody = "";
+      if (edit.dataset.type !== "file") {
+        const raw = await fetchRaw(card);
+        if (raw === null) return;
+        initialBody = raw;
+      }
       const actions = card.querySelector(".actions");
       actions.hidden = true;
       const form = document.createElement("form");
@@ -242,7 +274,7 @@
         bIn.name = "body";
         bIn.rows = 5;
         bIn.required = true;
-        bIn.value = card.dataset.raw || "";
+        bIn.value = initialBody;
         form.append(bIn);
       }
       const err = document.createElement("p");
@@ -279,6 +311,7 @@
     const del = e.target.closest(".del");
     if (del && confirm("Permanently delete this item?")) {
       const r = await fetch(`/items/${del.dataset.id}/delete`, { method: "POST", headers: XHR });
+      if (r.status === 401) return (location.href = "/login");
       if (r.ok || r.status === 204) refresh();
     }
   });

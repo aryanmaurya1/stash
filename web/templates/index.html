@@ -93,7 +93,7 @@
 
 {{define "feed"}}
 {{range .Items}}
-<article class="card item{{if .Pinned}} pinned{{end}}" data-id="{{.ID}}"{{if ne .Type "file"}} data-raw="{{.Body}}"{{end}}>
+<article class="card item{{if .Pinned}} pinned{{end}}" data-id="{{.ID}}"{{if and (ne .Type "file") (ne .Type "secret")}} data-raw="{{.Body}}"{{end}}>
   <div class="item-top">
     <div class="head">
       <span class="badge {{.Type}}">{{.Type}}</span>
@@ -131,5 +131,12 @@
 <div class="card empty-state">
   <p class="muted">{{if or .Q .Type}}No matching items found.{{else}}Your stash is empty. Add a snippet, note, or file above.{{end}}</p>
 </div>
+{{end}}
+{{if or (gt .Page 1) .HasMore}}
+<nav class="pager actions" aria-label="Pagination">
+  {{if gt .Page 1}}<a class="btn sm ghost" data-page="{{.PrevPage}}" href="/?page={{.PrevPage}}{{if .Type}}&type={{.Type}}{{end}}{{if .Q}}&q={{.Q}}{{end}}">← Newer</a>{{end}}
+  <span class="muted">Page {{.Page}}</span>
+  {{if .HasMore}}<a class="btn sm ghost" data-page="{{.NextPage}}" href="/?page={{.NextPage}}{{if .Type}}&type={{.Type}}{{end}}{{if .Q}}&q={{.Q}}{{end}}">Older →</a>{{end}}
+</nav>
 {{end}}
 {{end}}

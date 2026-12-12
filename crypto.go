@@ -3,27 +3,40 @@ package main
 import (
 	"crypto/aes"
 	"crypto/cipher"
-	"crypto/hmac"
+	"crypto/hkdf"
 	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"strings"
 )
 
-const pbkdf2Iter = 210000
+const (
+	pbkdf2Iter = 600000
 
-// deriveKeys derives independent AES and HMAC keys from the master secret.
+	streamMagic     = "STSH1\x00"
+	streamPrefixLen = 8
+	streamHeaderLen = len(streamMagic) + streamPrefixLen + 8 // magic(6) + noncePrefix(8) + plainLen(8)
+	streamChunkSize = 64 * 1024
+)
+
+// deriveKeys derives independent AES and HMAC keys from the master secret using HKDF-SHA256.
 func deriveKeys(secret string) (encKey, macKey []byte) {
-	h := func(label string) []byte {
-		m := hmac.New(sha256.New, []byte(secret))
-		m.Write([]byte(label))
-		return m.Sum(nil)
+	encKey, err := hkdf.Key(sha256.New, []byte(secret), nil, "stash-enc-v1", 32)
+	if err != nil {
+		panic("hkdf enc: " + err.Error())
 	}
-	return h("stash-enc-v1"), h("stash-mac-v1")
+	macKey, err = hkdf.Key(sha256.New, []byte(secret), nil, "stash-mac-v1", 32)
+	if err != nil {
+		panic("hkdf mac: " + err.Error())
+	}
+	return encKey, macKey
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {
@@ -34,8 +47,13 @@ func newGCM(key []byte) (cipher.AEAD, error) {
 	return cipher.NewGCM(b)
 }
 
-// seal encrypts plaintext with AES-256-GCM; output = nonce || ciphertext.
+// seal encrypts plaintext with AES-256-GCM without AAD; output = nonce || ciphertext.
 func seal(key, plaintext []byte) ([]byte, error) {
+	return sealWithAAD(key, plaintext, nil)
+}
+
+// sealWithAAD encrypts plaintext with AES-256-GCM bound to aad; output = nonce || ciphertext.
+func sealWithAAD(key, plaintext, aad []byte) ([]byte, error) {
 	g, err := newGCM(key)
 	if err != nil {
 		return nil, err
@@ -44,10 +62,14 @@ func seal(key, plaintext []byte) ([]byte, error) {
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err
 	}
-	return g.Seal(nonce, nonce, plaintext, nil), nil
+	return g.Seal(nonce, nonce, plaintext, aad), nil
 }
 
 func open(key, data []byte) ([]byte, error) {
+	return openWithAAD(key, data, nil)
+}
+
+func openWithAAD(key, data, aad []byte) ([]byte, error) {
 	g, err := newGCM(key)
 	if err != nil {
 		return nil, err
@@ -55,7 +77,199 @@ func open(key, data []byte) ([]byte, error) {
 	if len(data) < g.NonceSize() {
 		return nil, errors.New("ciphertext too short")
 	}
-	return g.Open(nil, data[:g.NonceSize()], data[g.NonceSize():], nil)
+	return g.Open(nil, data[:g.NonceSize()], data[g.NonceSize():], aad)
+}
+
+func chunkAAD(baseAAD []byte, idx uint32, final bool) []byte {
+	out := make([]byte, len(baseAAD)+5)
+	copy(out, baseAAD)
+	binary.BigEndian.PutUint32(out[len(baseAAD):], idx)
+	if final {
+		out[len(baseAAD)+4] = 1
+	}
+	return out
+}
+
+func chunkNonce(prefix []byte, idx uint32) []byte {
+	var n [12]byte
+	copy(n[:8], prefix)
+	binary.BigEndian.PutUint32(n[8:], idx)
+	return n[:]
+}
+
+// sealStream encrypts r in 64 KiB AES-256-GCM chunks to f (an *os.File),
+// binding every chunk to aad, its chunk index, and whether it is the final chunk.
+// Returns the total plaintext bytes written.
+func sealStream(key, aad []byte, f *os.File, r io.Reader) (int64, error) {
+	g, err := newGCM(key)
+	if err != nil {
+		return 0, err
+	}
+	var hdr [streamHeaderLen]byte
+	copy(hdr[:len(streamMagic)], streamMagic)
+	prefix := hdr[len(streamMagic) : len(streamMagic)+streamPrefixLen]
+	if _, err := rand.Read(prefix); err != nil {
+		return 0, err
+	}
+	if _, err := f.Write(hdr[:]); err != nil {
+		return 0, err
+	}
+
+	buf := make([]byte, streamChunkSize)
+	var ct []byte
+	var total int64
+	var idx uint32
+	for {
+		n, rerr := io.ReadFull(r, buf)
+		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
+			return 0, rerr
+		}
+		final := rerr == io.EOF || rerr == io.ErrUnexpectedEOF
+		if n == 0 && idx > 0 {
+			// Previous chunk wasn't marked final because the stream ended on a chunk boundary.
+			// Write a zero-length authenticated final chunk to seal stream termination.
+			ct = g.Seal(ct[:0], chunkNonce(prefix, idx), nil, chunkAAD(aad, idx, true))
+			if _, err := f.Write(ct); err != nil {
+				return 0, err
+			}
+			break
+		}
+		total += int64(n)
+		ct = g.Seal(ct[:0], chunkNonce(prefix, idx), buf[:n], chunkAAD(aad, idx, final))
+		if _, err := f.Write(ct); err != nil {
+			return 0, err
+		}
+		idx++
+		if final {
+			break
+		}
+	}
+
+	// Patch exact plaintext length into the header.
+	binary.BigEndian.PutUint64(hdr[len(streamMagic)+streamPrefixLen:], uint64(total))
+	if _, err := f.WriteAt(hdr[len(streamMagic)+streamPrefixLen:], int64(len(streamMagic)+streamPrefixLen)); err != nil {
+		return 0, err
+	}
+	return total, nil
+}
+
+// streamReadSeeker implements io.ReadSeekCloser over a chunk-encrypted blob file
+// with O(streamChunkSize) memory usage, supporting random access for HTTP Range requests.
+type streamReadSeeker struct {
+	f        *os.File
+	gcm      cipher.AEAD
+	aad      []byte
+	prefix   [streamPrefixLen]byte
+	plainLen int64
+	pos      int64
+	curIdx   int64
+	curBuf   []byte
+	encBuf   []byte
+}
+
+func openStreamFile(key, aad []byte, f *os.File) (*streamReadSeeker, error) {
+	var hdr [streamHeaderLen]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return nil, err
+	}
+	if string(hdr[:len(streamMagic)]) != streamMagic {
+		return nil, errors.New("not a stream blob")
+	}
+	g, err := newGCM(key)
+	if err != nil {
+		return nil, err
+	}
+	sr := &streamReadSeeker{
+		f:        f,
+		gcm:      g,
+		aad:      aad,
+		plainLen: int64(binary.BigEndian.Uint64(hdr[len(streamMagic)+streamPrefixLen:])),
+		curIdx:   -1,
+	}
+	copy(sr.prefix[:], hdr[len(streamMagic):len(streamMagic)+streamPrefixLen])
+	return sr, nil
+}
+
+func (s *streamReadSeeker) loadChunk(idx int64) error {
+	if idx == s.curIdx {
+		return nil
+	}
+	encChunkStride := int64(streamChunkSize + s.gcm.Overhead())
+	fileOff := int64(streamHeaderLen) + idx*encChunkStride
+
+	var wantPlain int64
+	var final bool
+	if s.plainLen == 0 {
+		wantPlain = 0
+		final = true
+	} else {
+		rem := s.plainLen - idx*streamChunkSize
+		if rem <= 0 {
+			return io.EOF
+		}
+		if rem > streamChunkSize {
+			wantPlain = streamChunkSize
+			final = false
+		} else {
+			wantPlain = rem
+			// If the plaintext ends on an exact chunk boundary, sealStream wrote a trailing 0-byte final chunk,
+			// so this full chunk has final=false.
+			final = rem < streamChunkSize
+		}
+	}
+
+	needEnc := int(wantPlain) + s.gcm.Overhead()
+	if cap(s.encBuf) < needEnc {
+		s.encBuf = make([]byte, needEnc)
+	}
+	enc := s.encBuf[:needEnc]
+	if _, err := s.f.ReadAt(enc, fileOff); err != nil {
+		return err
+	}
+	pt, err := s.gcm.Open(s.curBuf[:0], chunkNonce(s.prefix[:], uint32(idx)), enc, chunkAAD(s.aad, uint32(idx), final))
+	if err != nil {
+		return err
+	}
+	s.curBuf = pt
+	s.curIdx = idx
+	return nil
+}
+
+func (s *streamReadSeeker) Read(p []byte) (int, error) {
+	if s.pos >= s.plainLen {
+		return 0, io.EOF
+	}
+	idx := s.pos / streamChunkSize
+	off := int(s.pos % streamChunkSize)
+	if err := s.loadChunk(idx); err != nil {
+		return 0, err
+	}
+	n := copy(p, s.curBuf[off:])
+	s.pos += int64(n)
+	return n, nil
+}
+
+func (s *streamReadSeeker) Seek(offset int64, whence int) (int64, error) {
+	var next int64
+	switch whence {
+	case io.SeekStart:
+		next = offset
+	case io.SeekCurrent:
+		next = s.pos + offset
+	case io.SeekEnd:
+		next = s.plainLen + offset
+	default:
+		return 0, errors.New("invalid whence")
+	}
+	if next < 0 {
+		return 0, errors.New("negative seek position")
+	}
+	s.pos = next
+	return s.pos, nil
+}
+
+func (s *streamReadSeeker) Close() error {
+	return s.f.Close()
 }
 
 // hashPassword returns "pbkdf2$iter$salt$hash" (base64).

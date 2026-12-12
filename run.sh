@@ -11,7 +11,7 @@ export STASH_PASSWORD="<your-password>"
 
 # Optional (defaults shown)
 export STASH_USER="admin"
-export STASH_ADDR="0.0.0.0:8080"      # default 127.0.0.1:8080
+export STASH_ADDR="127.0.0.1:8080"    # use 0.0.0.0:8080 only on a trusted LAN
 export STASH_DATA="data"              # DB + encrypted blobs directory
 export STASH_MAX_UPLOAD_MB="100"      # max file/folder upload size
 

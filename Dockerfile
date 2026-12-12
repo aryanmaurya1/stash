@@ -8,7 +8,7 @@ COPY . .
 # Pure-Go SQLite driver, so no cgo is needed and the binary is static.
 RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /out/stash .
 
-FROM alpine:3.20
+FROM alpine:3.21
 RUN adduser -D -u 10001 stash && mkdir /data && chown stash /data
 USER stash
 ENV STASH_ADDR=0.0.0.0:8080 STASH_DATA=/data

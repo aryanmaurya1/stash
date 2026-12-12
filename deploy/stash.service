@@ -5,9 +5,11 @@ After=network.target
 [Service]
 User=stash
 Group=stash
+UMask=0077
 EnvironmentFile=/etc/stash.env
 Environment=STASH_ADDR=127.0.0.1:8080
 Environment=STASH_DATA=/var/lib/stash
+Environment=STASH_TRUSTED_PROXY=127.0.0.1,::1
 ExecStart=/usr/local/bin/stash
 Restart=on-failure
 RestartSec=3

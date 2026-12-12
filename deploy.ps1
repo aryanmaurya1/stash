@@ -1,5 +1,6 @@
 param(
-    [string]$HostName = "admin@redmatter.fun"
+    [Parameter(Mandatory = $true)]
+    [string]$HostName
 )
 
 $ErrorActionPreference = "Stop"
@@ -13,9 +14,13 @@ $env:GOARCH = "amd64"
 go build -trimpath -ldflags="-s -w" -o ".\dist\stash-linux-amd64" .
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+Write-Host "Preparing private staging directory on $HostName..." -ForegroundColor Cyan
+ssh $HostName "mkdir -p ~/.cache/stash-deploy && chmod 700 ~/.cache/stash-deploy"
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
 Write-Host "Uploading binary to $HostName..." -ForegroundColor Cyan
-scp ".\dist\stash-linux-amd64" "${HostName}:/tmp/stash"
+scp ".\dist\stash-linux-amd64" "${HostName}:~/.cache/stash-deploy/stash"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Installing binary and restarting stash on $HostName..." -ForegroundColor Cyan
-ssh -t $HostName "sudo install -m 755 /tmp/stash /usr/local/bin/stash && sudo systemctl restart stash && sudo systemctl status stash --no-pager"
+ssh -t $HostName "sudo install -m 755 ~/.cache/stash-deploy/stash /usr/local/bin/stash && rm -f ~/.cache/stash-deploy/stash && sudo systemctl restart stash && sudo systemctl status stash --no-pager"

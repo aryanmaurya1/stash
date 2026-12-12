@@ -1,16 +1,19 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 )
@@ -28,7 +31,7 @@ type Item struct {
 	Title     string
 	Filename  string
 	Size      int64
-	Body      string // decrypted text (snippet/note)
+	Body      string // decrypted text (snippet/note/secret)
 	BlobName  string
 	CreatedAt time.Time
 	Pinned    bool
@@ -45,7 +48,8 @@ func NewStore(dataDir string, key []byte) (*Store, error) {
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", filepath.Join(dataDir, "stash.db"))
+	dbPath := filepath.Join(dataDir, "stash.db")
+	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
@@ -62,15 +66,62 @@ func NewStore(dataDir string, key []byte) (*Store, error) {
 		pinned INTEGER NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
+		db.Close()
 		return nil, err
 	}
 	_, _ = db.Exec(`ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`)
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS sessions (
+		id_hash TEXT PRIMARY KEY,
+		user TEXT NOT NULL,
+		expires_at INTEGER NOT NULL
+	)`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+	_ = os.Chmod(dbPath, 0o600)
 	return &Store{db: db, blobDir: blobDir, key: key}, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// Session persistence for server-side revocable sessions.
+func (s *Store) CreateSession(idHash, user string, exp time.Time) error {
+	now := time.Now().Unix()
+	_, _ = s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now)
+	_, err := s.db.Exec(`INSERT INTO sessions(id_hash, user, expires_at) VALUES(?,?,?)`, idHash, user, exp.Unix())
+	return err
+}
+
+func (s *Store) ValidSession(idHash, user string) bool {
+	var exp int64
+	var gotUser string
+	err := s.db.QueryRow(`SELECT user, expires_at FROM sessions WHERE id_hash=?`, idHash).Scan(&gotUser, &exp)
+	if err != nil {
+		return false
+	}
+	if time.Now().Unix() > exp || gotUser != user {
+		_, _ = s.db.Exec(`DELETE FROM sessions WHERE id_hash=?`, idHash)
+		return false
+	}
+	return true
+}
+
+func (s *Store) DeleteSession(idHash string) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE id_hash=?`, idHash)
+	return err
+}
+
 var unsafeChars = regexp.MustCompile(`[\x00-\x1f\x7f"\\/:*?<>|]`)
+
+// truncateRunes truncates s to at most max Unicode runes without splitting multi-byte UTF-8 sequences.
+func truncateRunes(s string, max int) string {
+	if utf8.RuneCountInString(s) <= max {
+		return s
+	}
+	r := []rune(s)
+	return string(r[:max])
+}
 
 // sanitizeFilename strips directories and unsafe characters from a client filename.
 func sanitizeFilename(name string) string {
@@ -83,10 +134,7 @@ func sanitizeFilename(name string) string {
 	if name == "" {
 		name = "file"
 	}
-	if len(name) > 200 {
-		name = name[:200]
-	}
-	return name
+	return truncateRunes(name, 200)
 }
 
 // sanitizeZipPath makes a client-supplied relative path safe for a zip entry
@@ -106,8 +154,18 @@ func sanitizeZipPath(p string) string {
 
 func randomName() string {
 	b := make([]byte, 16)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("rand: " + err.Error())
+	}
 	return hex.EncodeToString(b) + ".bin"
+}
+
+func itemAAD(id int64, typ string) []byte {
+	return []byte(fmt.Sprintf("item:%d:%s", id, typ))
+}
+
+func blobAAD(name string) []byte {
+	return []byte("blob:" + name)
 }
 
 func (s *Store) blobPath(name string) (string, error) {
@@ -119,37 +177,56 @@ func (s *Store) blobPath(name string) (string, error) {
 }
 
 func (s *Store) AddText(typ, title, body string) (int64, error) {
-	enc, err := seal(s.key, []byte(body))
+	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
 	}
-	res, err := s.db.Exec(`INSERT INTO items(type,title,size,body_enc,created_at) VALUES(?,?,?,?,?)`,
-		typ, title, len(body), enc, time.Now().Unix())
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`INSERT INTO items(type,title,size,created_at) VALUES(?,?,?,?)`,
+		typ, title, len(body), time.Now().Unix())
 	if err != nil {
 		return 0, err
 	}
-	return res.LastInsertId()
+	id, err := res.LastInsertId()
+	if err != nil {
+		return 0, err
+	}
+	enc, err := sealWithAAD(s.key, []byte(body), itemAAD(id, typ))
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`UPDATE items SET body_enc=? WHERE id=?`, enc, id); err != nil {
+		return 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return id, nil
 }
 
 func (s *Store) AddFile(title, filename string, r io.Reader) (int64, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return 0, err
-	}
-	enc, err := seal(s.key, data)
-	if err != nil {
-		return 0, err
-	}
 	name := randomName()
 	p, err := s.blobPath(name)
 	if err != nil {
 		return 0, err
 	}
-	if err := os.WriteFile(p, enc, 0o600); err != nil {
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return 0, err
 	}
+	size, err := sealStream(s.key, blobAAD(name), f, r)
+	cerr := f.Close()
+	if err != nil {
+		os.Remove(p)
+		return 0, err
+	}
+	if cerr != nil {
+		os.Remove(p)
+		return 0, cerr
+	}
 	res, err := s.db.Exec(`INSERT INTO items(type,title,filename,size,blob_name,created_at) VALUES(?,?,?,?,?,?)`,
-		TypeFile, title, sanitizeFilename(filename), len(data), name, time.Now().Unix())
+		TypeFile, title, sanitizeFilename(filename), size, name, time.Now().Unix())
 	if err != nil {
 		os.Remove(p)
 		return 0, err
@@ -166,7 +243,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 	}
 	it.CreatedAt = time.Unix(ts, 0)
 	if it.Type != TypeFile && enc != nil {
-		pt, err := open(s.key, enc)
+		pt, err := openWithAAD(s.key, enc, itemAAD(it.ID, it.Type))
 		if err != nil {
 			return nil, err
 		}
@@ -209,7 +286,8 @@ func (s *Store) Counts() (all, snippets, notes, files, secrets int) {
 
 // List returns items newest-first, filtered by type ("" = all) and a
 // case-insensitive keyword over title, filename and decrypted body.
-func (s *Store) List(typ, q string) ([]*Item, error) {
+// If limit > 0, returns at most limit items starting at offset and reports whether more exist.
+func (s *Store) List(typ, q string, limit, offset int) ([]*Item, bool, error) {
 	query := `SELECT ` + cols + ` FROM items`
 	var args []any
 	if typ == TypeSnippet || typ == TypeNote || typ == TypeFile || typ == TypeSecret {
@@ -219,15 +297,17 @@ func (s *Store) List(typ, q string) ([]*Item, error) {
 	query += ` ORDER BY pinned DESC, created_at DESC, id DESC`
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	defer rows.Close()
 	q = strings.ToLower(strings.TrimSpace(q))
 	var out []*Item
+	var skipped int
+	var hasMore bool
 	for rows.Next() {
 		it, err := s.scan(rows)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if q != "" &&
 			!strings.Contains(strings.ToLower(it.Title), q) &&
@@ -235,21 +315,66 @@ func (s *Store) List(typ, q string) ([]*Item, error) {
 			!strings.Contains(strings.ToLower(it.Body), q) {
 			continue
 		}
+		if offset > 0 && skipped < offset {
+			skipped++
+			continue
+		}
+		if limit > 0 && len(out) >= limit {
+			hasMore = true
+			break
+		}
 		out = append(out, it)
 	}
-	return out, rows.Err()
+	return out, hasMore, rows.Err()
+}
+
+type nopSeekCloser struct {
+	*bytes.Reader
+}
+
+func (nopSeekCloser) Close() error { return nil }
+
+// OpenFile returns a streaming io.ReadSeekCloser over the decrypted blob and its plaintext size.
+func (s *Store) OpenFile(it *Item) (io.ReadSeekCloser, int64, error) {
+	p, err := s.blobPath(it.BlobName)
+	if err != nil {
+		return nil, 0, err
+	}
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, 0, err
+	}
+	sr, err := openStreamFile(s.key, blobAAD(it.BlobName), f)
+	if err == nil {
+		return sr, sr.plainLen, nil
+	}
+	// Fallback for legacy single-GCM blobs
+	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+		f.Close()
+		return nil, 0, serr
+	}
+	enc, rerr := io.ReadAll(f)
+	f.Close()
+	if rerr != nil {
+		return nil, 0, rerr
+	}
+	pt, oerr := openWithAAD(s.key, enc, blobAAD(it.BlobName))
+	if oerr != nil {
+		pt, oerr = open(s.key, enc)
+		if oerr != nil {
+			return nil, 0, oerr
+		}
+	}
+	return nopSeekCloser{bytes.NewReader(pt)}, int64(len(pt)), nil
 }
 
 func (s *Store) ReadFile(it *Item) ([]byte, error) {
-	p, err := s.blobPath(it.BlobName)
+	rc, _, err := s.OpenFile(it)
 	if err != nil {
 		return nil, err
 	}
-	enc, err := os.ReadFile(p)
-	if err != nil {
-		return nil, err
-	}
-	return open(s.key, enc)
+	defer rc.Close()
+	return io.ReadAll(rc)
 }
 
 func (s *Store) Update(id int64, title, body string) error {
@@ -261,7 +386,7 @@ func (s *Store) Update(id int64, title, body string) error {
 		_, err = s.db.Exec(`UPDATE items SET title=? WHERE id=?`, title, id)
 		return err
 	}
-	enc, err := seal(s.key, []byte(body))
+	enc, err := sealWithAAD(s.key, []byte(body), itemAAD(it.ID, it.Type))
 	if err != nil {
 		return err
 	}
