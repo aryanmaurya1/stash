@@ -18,7 +18,7 @@ import (
 	"time"
 )
 
-//go:embed templates/*.html static/*
+//go:embed web
 var assets embed.FS
 
 type App struct {
@@ -73,7 +73,7 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error)
 	tpl, err := template.New("").Funcs(template.FuncMap{
 		"size": humanSize, "ago": ago, "hasSuffix": strings.HasSuffix,
 		"stamp": func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
-	}).ParseFS(assets, "templates/*.html")
+	}).ParseFS(assets, "web/templates/*.html")
 	if err != nil {
 		return nil, err
 	}
@@ -82,7 +82,7 @@ func newApp(dataDir, user, pwHash, secret string, maxUpload int64) (*App, error)
 
 func (a *App) routes() http.Handler {
 	mux := http.NewServeMux()
-	sub, _ := fs.Sub(assets, "static")
+	sub, _ := fs.Sub(assets, "web/static")
 	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
 	mux.HandleFunc("GET /login", a.loginPage)
 	mux.HandleFunc("POST /login", a.loginPost)
