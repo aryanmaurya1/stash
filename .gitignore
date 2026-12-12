@@ -3,3 +3,4 @@ data/
 /stash
 .env
 dist/
+stash-linux-amd64
