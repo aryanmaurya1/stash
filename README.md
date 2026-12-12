@@ -1,5 +1,7 @@
 # Stash
 
+> **Warning: this is a vibe-coded app.** It was built with AI assistance and has not had a security audit or thorough testing. It may contain bugs or security issues, so use it at your own risk and don't rely on it as the only copy of important data.
+
 Small self-hosted, encrypted stash for snippets, notes and files (including whole folders) that you can reach from any device. Built with Go, `html/template` and SQLite; no UI framework. Implements Phase 1 of [docs/stash.prd.txt](docs/stash.prd.txt); the build plan is in [docs/PLAN.md](docs/PLAN.md).
 
 ## Features
