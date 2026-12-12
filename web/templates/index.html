@@ -2,7 +2,7 @@
 <html lang="en"><head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Stash</title>
+<title>Stash — Encrypted Vault</title>
 <link rel="stylesheet" href="/static/style.css">
 <script src="/static/app.js" defer></script>
 </head><body>
@@ -15,72 +15,90 @@
       <div>
         <div class="brand-row">
           <h1>Stash</h1>
-          <span class="enc-pill">AES-256-GCM</span>
+          <span class="enc-pill"><span class="enc-dot" aria-hidden="true"></span>AES-256-GCM</span>
         </div>
-        <p class="muted">Signed in as <strong>{{.User}}</strong></p>
+        <p class="muted">Personal encrypted vault</p>
       </div>
     </div>
-    <form method="post" action="/logout"><button class="btn ghost" type="submit">Logout</button></form>
+    <div class="top-right">
+      <span class="user-pill">Signed in as <strong>{{.User}}</strong></span>
+      <form method="post" action="/logout"><button class="btn sm ghost" type="submit">Logout</button></form>
+    </div>
   </div>
 </header>
 
-<main>
-  <section class="card composer">
-    <div class="composer-head">
-      <h2>Add to stash</h2>
-      <div class="seg" id="typeSeg" role="tablist" aria-label="Item type">
-        <button type="button" class="seg-btn on" data-val="snippet" role="tab" aria-selected="true">Snippet</button>
-        <button type="button" class="seg-btn" data-val="note" role="tab" aria-selected="false">Note</button>
-        <button type="button" class="seg-btn" data-val="file" role="tab" aria-selected="false">File</button>
-        <button type="button" class="seg-btn" data-val="secret" role="tab" aria-selected="false">Secret</button>
-      </div>
-    </div>
-    <form id="add" method="post" action="/items" enctype="multipart/form-data">
-      <select name="type" id="type" aria-label="Type" hidden>
-        <option value="snippet">Snippet</option>
-        <option value="note">Note (Markdown)</option>
-        <option value="file">File</option>
-        <option value="secret">Secret text</option>
-      </select>
-      <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
-      <textarea name="body" id="body" rows="4" placeholder="Paste text, a command, a key…"></textarea>
-      <div id="drop" class="drop" hidden>
-        <div class="drop-icon" aria-hidden="true">
-          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+<main class="workspace">
+  <aside class="rail">
+    <section class="card composer">
+      <div class="composer-head">
+        <div class="composer-title-row">
+          <h2>New Entry</h2>
+          <span class="hint muted" id="typeHint">Plain text · encrypted</span>
         </div>
-        <p>Drag &amp; drop files or a folder here</p>
-        <div class="actions">
-          <button class="btn" type="button" id="pickFiles">Choose files</button>
-          <button class="btn" type="button" id="pickFolder">Choose folder</button>
+        <div class="seg" id="typeSeg" role="tablist" aria-label="Item type">
+          <button type="button" class="seg-btn on" data-val="snippet" role="tab" aria-selected="true">Snippet</button>
+          <button type="button" class="seg-btn" data-val="note" role="tab" aria-selected="false">Note</button>
+          <button type="button" class="seg-btn" data-val="file" role="tab" aria-selected="false">File</button>
+          <button type="button" class="seg-btn" data-val="secret" role="tab" aria-selected="false">Secret</button>
         </div>
-        <ul id="sel" class="sel muted"></ul>
-        <div id="bundleOpt" class="bundle-opt" hidden>
-          <label class="bundle-chk"><input type="checkbox" id="bundle"> Create bundle (.zip)</label>
-          <input type="text" id="bundleName" placeholder="Bundle name (e.g. docs)" maxlength="120" aria-label="Bundle name" hidden>
+      </div>
+      <form id="add" method="post" action="/items" enctype="multipart/form-data">
+        <select name="type" id="type" aria-label="Type" hidden>
+          <option value="snippet">Snippet</option>
+          <option value="note">Note (Markdown)</option>
+          <option value="file">File</option>
+          <option value="secret">Secret text</option>
+        </select>
+        <input name="title" placeholder="Title (optional)" maxlength="200" aria-label="Title">
+        <textarea name="body" id="body" rows="5" placeholder="Paste text, a command, a key…"></textarea>
+        <div id="drop" class="drop" hidden>
+          <div class="drop-icon" aria-hidden="true">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>
+          </div>
+          <p>Drag &amp; drop files or a folder here</p>
+          <div class="actions">
+            <button class="btn sm" type="button" id="pickFiles">Choose files</button>
+            <button class="btn sm" type="button" id="pickFolder">Choose folder</button>
+          </div>
+          <ul id="sel" class="sel muted"></ul>
+          <div id="bundleOpt" class="bundle-opt" hidden>
+            <label class="bundle-chk"><input type="checkbox" id="bundle"> Create bundle (.zip)</label>
+            <input type="text" id="bundleName" placeholder="Bundle name (e.g. docs)" maxlength="120" aria-label="Bundle name" hidden>
+          </div>
+          <button class="btn ghost sm" type="button" id="clear" hidden>Clear selection</button>
+          <input type="file" id="fileInput" multiple hidden>
+          <input type="file" id="dirInput" webkitdirectory hidden>
         </div>
-        <button class="btn ghost sm" type="button" id="clear" hidden>Clear selection</button>
-        <input type="file" id="fileInput" multiple hidden>
-        <input type="file" id="dirInput" webkitdirectory hidden>
-      </div>
-      <progress id="prog" max="1" value="0" hidden></progress>
-      <p class="error" id="msg" role="alert" hidden></p>
-      <div class="composer-foot">
-        <span class="hint muted" id="typeHint">Plain text · encrypted at rest</span>
-        <button class="btn primary" type="submit">Save to stash</button>
-      </div>
-    </form>
-  </section>
+        <progress id="prog" max="1" value="0" hidden></progress>
+        <p class="error" id="msg" role="alert" hidden></p>
+        <div class="composer-foot">
+          <button class="btn primary full" type="submit">Save to stash</button>
+        </div>
+      </form>
+    </section>
 
-  <section class="filters">
-    <div class="search-box">
-      <svg class="search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
-      <input type="search" id="q" value="{{.Q}}" placeholder="Search title, filename, or text…" aria-label="Search">
+    <div class="shortcuts" aria-hidden="true">
+      <span><kbd>/</kbd> Search</span>
+      <span><kbd>Ctrl</kbd>+<kbd>Enter</kbd> Save</span>
+      <span><kbd>Esc</kbd> Cancel</span>
     </div>
-    <div id="tabs">{{template "tabs" .}}</div>
-  </section>
+  </aside>
 
-  <div id="feed">{{template "feed" .}}</div>
+  <section class="feed-col">
+    <div class="filters">
+      <div class="search-box">
+        <svg class="search-ico" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input type="search" id="q" value="{{.Q}}" placeholder="Search title, filename, or encrypted text…" aria-label="Search">
+        <kbd class="search-kbd" aria-hidden="true">/</kbd>
+      </div>
+      <div id="tabs">{{template "tabs" .}}</div>
+    </div>
+
+    <div id="feed">{{template "feed" .}}</div>
+  </section>
 </main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
 </body></html>
 
 {{define "tabs"}}
@@ -93,7 +111,7 @@
 
 {{define "feed"}}
 {{range .Items}}
-<article class="card item{{if .Pinned}} pinned{{end}}" data-id="{{.ID}}"{{if and (ne .Type "file") (ne .Type "secret")}} data-raw="{{.Body}}"{{end}}>
+<article class="card item{{if .Pinned}} pinned{{end}}" data-id="{{.ID}}" data-type="{{.Type}}"{{if and (ne .Type "file") (ne .Type "secret")}} data-raw="{{.Body}}"{{end}}>
   <div class="item-top">
     <div class="head">
       <span class="badge {{.Type}}">{{.Type}}</span>
@@ -116,7 +134,7 @@
     {{if eq .Type "file"}}
       <a class="btn sm" href="/items/{{.ID}}/download" title="Download{{if hasSuffix .Filename ".zip"}} (zip){{end}} ({{size .Size}})" aria-label="Download">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
-        <span>{{size .Size}}</span>
+        <span>Download · {{size .Size}}</span>
       </a>
     {{else}}
       {{if eq .Type "secret"}}<button class="btn ico reveal" type="button" title="Reveal" aria-label="Reveal"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>{{end}}
@@ -129,7 +147,10 @@
 </article>
 {{else}}
 <div class="card empty-state">
-  <p class="muted">{{if or .Q .Type}}No matching items found.{{else}}Your stash is empty. Add a snippet, note, or file above.{{end}}</p>
+  <div class="empty-ico" aria-hidden="true">
+    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>
+  </div>
+  <p class="muted">{{if or .Q .Type}}No matching items found.{{else}}Your stash is empty. Add a snippet, note, file, or secret from the left panel.{{end}}</p>
 </div>
 {{end}}
 {{if or (gt .Page 1) .HasMore}}

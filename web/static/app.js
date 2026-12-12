@@ -149,6 +149,43 @@
     });
   }
 
+  let toastTimer;
+  function notify(msg) {
+    const el = $("#toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+  }
+
+  document.addEventListener("keydown", (e) => {
+    const tag = (e.target && e.target.tagName) || "";
+    const inField = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+    if (e.key === "/" && !inField && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      $("#q").focus();
+      return;
+    }
+    if (e.key === "Escape") {
+      const openEdit = document.querySelector(".edit-form");
+      if (openEdit) {
+        const cancel = openEdit.querySelector('button[type="button"]');
+        if (cancel) cancel.click();
+        return;
+      }
+      if (document.activeElement === $("#q")) $("#q").blur();
+      return;
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && inField) {
+      const f = e.target.closest("form");
+      if (f && (f.id === "add" || f.classList.contains("edit-form"))) {
+        e.preventDefault();
+        f.requestSubmit();
+      }
+    }
+  });
+
   let timer;
   $("#q").addEventListener("input", () => { state.page = 1; clearTimeout(timer); timer = setTimeout(refresh, 200); });
 
@@ -192,6 +229,7 @@
     prog.hidden = true;
     $("#body").value = ""; form.title.value = "";
     $("#clear").onclick();
+    notify("Saved to stash");
     refresh();
   });
 
@@ -238,14 +276,16 @@
       copy.innerHTML = ICO.check;
       copy.title = "Copied";
       copy.classList.add("copied");
+      notify("Copied to clipboard");
       setTimeout(() => { copy.innerHTML = ICO.copy; copy.title = "Copy"; copy.classList.remove("copied"); }, 1500);
       return;
     }
     const pin = e.target.closest(".pin");
     if (pin) {
+      const wasPinned = pin.classList.contains("on");
       const r = await fetch(`/items/${pin.dataset.id}/pin`, { method: "POST", headers: XHR });
       if (r.status === 401) return (location.href = "/login");
-      if (r.ok || r.status === 204) refresh();
+      if (r.ok || r.status === 204) { notify(wasPinned ? "Unpinned" : "Pinned to top"); refresh(); }
       return;
     }
     const edit = e.target.closest(".edit");
@@ -302,6 +342,7 @@
         const r = await fetch(`/items/${edit.dataset.id}/edit`, { method: "POST", headers: XHR, body });
         if (r.status === 401) return (location.href = "/login");
         if (!r.ok) { err.textContent = (await r.text()).trim() || "Failed to update"; err.hidden = false; return; }
+        notify("Updated");
         refresh();
       };
       card.append(form);
@@ -312,7 +353,7 @@
     if (del && confirm("Permanently delete this item?")) {
       const r = await fetch(`/items/${del.dataset.id}/delete`, { method: "POST", headers: XHR });
       if (r.status === 401) return (location.href = "/login");
-      if (r.ok || r.status === 204) refresh();
+      if (r.ok || r.status === 204) { notify("Deleted"); refresh(); }
     }
   });
 

@@ -4,3 +4,4 @@ data/
 .env
 dist/
 stash-linux-amd64
+deploy.local.ps1
