@@ -19,6 +19,7 @@ const (
 	TypeSnippet = "snippet"
 	TypeNote    = "note"
 	TypeFile    = "file"
+	TypeSecret  = "secret"
 )
 
 type Item struct {
@@ -30,6 +31,7 @@ type Item struct {
 	Body      string // decrypted text (snippet/note)
 	BlobName  string
 	CreatedAt time.Time
+	Pinned    bool
 }
 
 type Store struct {
@@ -56,11 +58,13 @@ func NewStore(dataDir string, key []byte) (*Store, error) {
 		size INTEGER NOT NULL DEFAULT 0,
 		body_enc BLOB,
 		blob_name TEXT NOT NULL DEFAULT '',
-		created_at INTEGER NOT NULL
+		created_at INTEGER NOT NULL,
+		pinned INTEGER NOT NULL DEFAULT 0
 	)`)
 	if err != nil {
 		return nil, err
 	}
+	_, _ = db.Exec(`ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`)
 	return &Store{db: db, blobDir: blobDir, key: key}, nil
 }
 
@@ -157,7 +161,7 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 	var it Item
 	var enc []byte
 	var ts int64
-	if err := row.Scan(&it.ID, &it.Type, &it.Title, &it.Filename, &it.Size, &enc, &it.BlobName, &ts); err != nil {
+	if err := row.Scan(&it.ID, &it.Type, &it.Title, &it.Filename, &it.Size, &enc, &it.BlobName, &ts, &it.Pinned); err != nil {
 		return nil, err
 	}
 	it.CreatedAt = time.Unix(ts, 0)
@@ -171,14 +175,14 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 	return &it, nil
 }
 
-const cols = `id,type,title,filename,size,body_enc,blob_name,created_at`
+const cols = `id,type,title,filename,size,body_enc,blob_name,created_at,pinned`
 
 func (s *Store) Get(id int64) (*Item, error) {
 	return s.scan(s.db.QueryRow(`SELECT `+cols+` FROM items WHERE id=?`, id))
 }
 
 // Counts returns item counts per type, ignoring search/filter.
-func (s *Store) Counts() (all, snippets, notes, files int) {
+func (s *Store) Counts() (all, snippets, notes, files, secrets int) {
 	rows, err := s.db.Query(`SELECT type, COUNT(*) FROM items GROUP BY type`)
 	if err != nil {
 		return
@@ -196,6 +200,8 @@ func (s *Store) Counts() (all, snippets, notes, files int) {
 			notes = n
 		case TypeFile:
 			files = n
+		case TypeSecret:
+			secrets = n
 		}
 	}
 	return
@@ -206,11 +212,11 @@ func (s *Store) Counts() (all, snippets, notes, files int) {
 func (s *Store) List(typ, q string) ([]*Item, error) {
 	query := `SELECT ` + cols + ` FROM items`
 	var args []any
-	if typ == TypeSnippet || typ == TypeNote || typ == TypeFile {
+	if typ == TypeSnippet || typ == TypeNote || typ == TypeFile || typ == TypeSecret {
 		query += ` WHERE type=?`
 		args = append(args, typ)
 	}
-	query += ` ORDER BY created_at DESC, id DESC`
+	query += ` ORDER BY pinned DESC, created_at DESC, id DESC`
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
@@ -244,6 +250,36 @@ func (s *Store) ReadFile(it *Item) ([]byte, error) {
 		return nil, err
 	}
 	return open(s.key, enc)
+}
+
+func (s *Store) Update(id int64, title, body string) error {
+	it, err := s.Get(id)
+	if err != nil {
+		return err
+	}
+	if it.Type == TypeFile {
+		_, err = s.db.Exec(`UPDATE items SET title=? WHERE id=?`, title, id)
+		return err
+	}
+	enc, err := seal(s.key, []byte(body))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`UPDATE items SET title=?, body_enc=?, size=? WHERE id=?`,
+		title, enc, len(body), id)
+	return err
+}
+
+func (s *Store) TogglePin(id int64) error {
+	res, err := s.db.Exec(`UPDATE items SET pinned = 1 - pinned WHERE id=?`, id)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *Store) Delete(id int64) error {

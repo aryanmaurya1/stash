@@ -236,3 +236,122 @@ func TestMarkdownNote(t *testing.T) {
 		t.Fatal("unsafe output", out)
 	}
 }
+
+func TestEditAndPreview(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	// create snippet and edit it
+	sb, sct := form(map[string]string{"type": "snippet", "title": "Old", "body": "v1"}, "", nil)
+	if w := do(srv, c, "POST", "/items", sb, sct); w.Code != 303 {
+		t.Fatal("create snippet", w.Code)
+	}
+	ef := url.Values{"title": {"New Title"}, "body": {"v2-updated"}}
+	if w := do(srv, c, "POST", "/items/1/edit", []byte(ef.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 {
+		t.Fatal("edit snippet", w.Code, w.Body.String())
+	}
+	// empty body rejected for snippet
+	bad := url.Values{"title": {"New Title"}, "body": {"   "}}
+	if w := do(srv, c, "POST", "/items/1/edit", []byte(bad.Encode()), "application/x-www-form-urlencoded"); w.Code != 400 {
+		t.Fatal("expected 400 for empty body, got", w.Code)
+	}
+	if w := do(srv, c, "GET", "/", nil, ""); !strings.Contains(w.Body.String(), "New Title") || !strings.Contains(w.Body.String(), "v2-updated") {
+		t.Fatal("edited snippet not in feed")
+	}
+
+	// upload text and audio files, edit file title, and verify preview endpoints
+	for _, tc := range []struct {
+		name, body, wantCT string
+	}{
+		{"notes.log", "line1\nline2", "text/plain; charset=utf-8"},
+		{"clip.mp3", "ID3-fake-audio", "audio/"},
+	} {
+		var b bytes.Buffer
+		m := multipart.NewWriter(&b)
+		m.WriteField("type", "file")
+		m.WriteField("title", "orig")
+		fw, _ := m.CreateFormFile("file", tc.name)
+		fw.Write([]byte(tc.body))
+		m.Close()
+		if w := do(srv, c, "POST", "/items", b.Bytes(), m.FormDataContentType()); w.Code != 303 {
+			t.Fatal("upload", tc.name, w.Code)
+		}
+	}
+
+	// rename file title (item 2)
+	rf := url.Values{"title": {"Renamed Log"}}
+	if w := do(srv, c, "POST", "/items/2/edit", []byte(rf.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 {
+		t.Fatal("edit file title", w.Code)
+	}
+	if w := do(srv, c, "GET", "/", nil, ""); !strings.Contains(w.Body.String(), "Renamed Log") || !strings.Contains(w.Body.String(), `data-src="/items/2/preview"`) || !strings.Contains(w.Body.String(), `<audio src="/items/3/preview"`) {
+		t.Fatal("expected renamed file, text preview, and audio preview in feed")
+	}
+
+	// text preview
+	if w := do(srv, c, "GET", "/items/2/preview", nil, ""); w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") || w.Body.String() != "line1\nline2" {
+		t.Fatal("text preview", w.Code, w.Header().Get("Content-Type"), w.Body.String())
+	}
+	// audio preview
+	if w := do(srv, c, "GET", "/items/3/preview", nil, ""); w.Code != 200 || w.Body.String() != "ID3-fake-audio" {
+		t.Fatal("audio preview", w.Code, w.Body.String())
+	}
+}
+
+func TestPinItem(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	for _, body := range []string{"FIRST-ITEM", "SECOND-ITEM"} {
+		b, ct := form(map[string]string{"type": "snippet", "body": body}, "", nil)
+		if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+			t.Fatal("create", w.Code)
+		}
+	}
+	// initially SECOND-ITEM (id 2) is above FIRST-ITEM (id 1)
+	feed := do(srv, c, "GET", "/", nil, "").Body.String()
+	if !(strings.Index(feed, "SECOND-ITEM") < strings.Index(feed, "FIRST-ITEM")) {
+		t.Fatal("expected newest-first before pin")
+	}
+
+	// pin FIRST-ITEM (id 1) -> moves to top
+	if w := do(srv, c, "POST", "/items/1/pin", nil, ""); w.Code != 303 {
+		t.Fatal("pin", w.Code)
+	}
+	feed = do(srv, c, "GET", "/", nil, "").Body.String()
+	if !(strings.Index(feed, "FIRST-ITEM") < strings.Index(feed, "SECOND-ITEM")) || !strings.Contains(feed, "★ Pinned") {
+		t.Fatal("expected pinned item first")
+	}
+
+	// unpin FIRST-ITEM -> back to newest-first
+	if w := do(srv, c, "POST", "/items/1/pin", nil, ""); w.Code != 303 {
+		t.Fatal("unpin", w.Code)
+	}
+	feed = do(srv, c, "GET", "/", nil, "").Body.String()
+	if !(strings.Index(feed, "SECOND-ITEM") < strings.Index(feed, "FIRST-ITEM")) {
+		t.Fatal("expected newest-first after unpin")
+	}
+}
+
+func TestSecretText(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	b, ct := form(map[string]string{"type": "secret", "title": "API Key", "body": "sk-super-secret-999"}, "", nil)
+	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+		t.Fatal("create secret", w.Code)
+	}
+
+	feed := do(srv, c, "GET", "/?type=secret", nil, "").Body.String()
+	if !strings.Contains(feed, `class="badge secret"`) || !strings.Contains(feed, "••••••••••••••••") {
+		t.Fatal("expected masked secret in feed")
+	}
+	if strings.Contains(feed, `<pre class="code secret-val" data-masked="1">sk-super-secret-999`) {
+		t.Fatal("secret plaintext should not be rendered inside pre")
+	}
+	if !strings.Contains(feed, "Secrets") || !strings.Contains(feed, "Reveal") {
+		t.Fatal("expected Secrets tab and Reveal button")
+	}
+}

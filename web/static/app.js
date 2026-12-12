@@ -40,9 +40,21 @@
     }
     $("#clear").hidden = !n;
     $("#drop").classList.toggle("has", !!n);
+    const showBundle = !sel.folder && n > 1;
+    $("#bundleOpt").hidden = !showBundle;
+    if (!showBundle) {
+      $("#bundle").checked = false;
+      $("#bundleName").value = "";
+      $("#bundleName").hidden = true;
+    }
   }
   function setFiles(list) { sel = { folder: null, entries: [...list].map((f) => ({ file: f, path: f.name })) }; renderSel(); }
   function setFolder(name, entries) { sel = { folder: name, entries }; renderSel(); }
+
+  $("#bundle").onchange = (e) => {
+    $("#bundleName").hidden = !e.target.checked;
+    if (e.target.checked) $("#bundleName").focus();
+  };
 
   $("#pickFiles").onclick = () => $("#fileInput").click();
   $("#pickFolder").onclick = () => $("#dirInput").click();
@@ -86,6 +98,7 @@
     snippet: ["Plain text · encrypted at rest", "Paste text, a command, a key…"],
     note: ["Markdown supported · encrypted at rest", "Write a Markdown note…"],
     file: ["Files & folders (zipped) · encrypted at rest", ""],
+    secret: ["Masked in feed · encrypted at rest", "Paste a password, API key, token…"],
   };
 
   function syncForm() {
@@ -143,9 +156,11 @@
     const jobs = [];
     if (type === "file") {
       if (!sel.entries.length) { msg.textContent = "Choose a file or folder first."; msg.hidden = false; return; }
-      if (sel.folder) {
+      if (sel.folder || (sel.entries.length > 1 && $("#bundle").checked)) {
+        const name = sel.folder || $("#bundleName").value.trim().replace(/\.zip$/i, "");
+        if (!name) { msg.textContent = "Enter a bundle name."; msg.hidden = false; $("#bundleName").focus(); return; }
         const fd = new FormData();
-        fd.set("type", "folder"); fd.set("title", title); fd.set("name", sel.folder);
+        fd.set("type", "folder"); fd.set("title", title); fd.set("name", name);
         for (const en of sel.entries) { fd.append("paths", en.path); fd.append("files", en.file, en.file.name); }
         jobs.push(fd);
       } else {
@@ -168,16 +183,97 @@
     refresh();
   });
 
+  const ICO = {
+    eye: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>`,
+    eyeOff: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19m-6.72-1.07a3 3 0 1 1-4.24-4.24"/><line x1="1" y1="1" x2="23" y2="23"/></svg>`,
+    copy: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+    check: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`,
+  };
+
   $("#feed").addEventListener("click", async (e) => {
+    const reveal = e.target.closest(".reveal");
+    if (reveal) {
+      const card = reveal.closest(".item");
+      const pre = card.querySelector(".secret-val");
+      const masked = pre.dataset.masked === "1";
+      pre.textContent = masked ? (card.dataset.raw || "") : "••••••••••••••••";
+      pre.dataset.masked = masked ? "0" : "1";
+      reveal.innerHTML = masked ? ICO.eyeOff : ICO.eye;
+      reveal.title = reveal.ariaLabel = masked ? "Hide" : "Reveal";
+      reveal.classList.toggle("on", masked);
+      return;
+    }
     const copy = e.target.closest(".copy");
     if (copy) {
       const card = copy.closest(".item");
       const text = card.dataset.raw;
       try { await navigator.clipboard.writeText(text); }
       catch { const t = document.createElement("textarea"); t.value = text; document.body.append(t); t.select(); document.execCommand("copy"); t.remove(); }
-      copy.textContent = "Copied ✓";
+      copy.innerHTML = ICO.check;
+      copy.title = "Copied";
       copy.classList.add("copied");
-      setTimeout(() => { copy.textContent = "Copy"; copy.classList.remove("copied"); }, 1500);
+      setTimeout(() => { copy.innerHTML = ICO.copy; copy.title = "Copy"; copy.classList.remove("copied"); }, 1500);
+      return;
+    }
+    const pin = e.target.closest(".pin");
+    if (pin) {
+      const r = await fetch(`/items/${pin.dataset.id}/pin`, { method: "POST", headers: XHR });
+      if (r.status === 401) return (location.href = "/login");
+      if (r.ok || r.status === 204) refresh();
+      return;
+    }
+    const edit = e.target.closest(".edit");
+    if (edit) {
+      const card = edit.closest(".item");
+      if (card.querySelector(".edit-form")) return;
+      const actions = card.querySelector(".actions");
+      actions.hidden = true;
+      const form = document.createElement("form");
+      form.className = "edit-form";
+      const tIn = document.createElement("input");
+      tIn.name = "title";
+      tIn.maxLength = 200;
+      tIn.placeholder = "Title (optional)";
+      tIn.value = edit.dataset.title || "";
+      form.append(tIn);
+      let bIn = null;
+      if (edit.dataset.type !== "file") {
+        bIn = document.createElement("textarea");
+        bIn.name = "body";
+        bIn.rows = 5;
+        bIn.required = true;
+        bIn.value = card.dataset.raw || "";
+        form.append(bIn);
+      }
+      const err = document.createElement("p");
+      err.className = "error";
+      err.hidden = true;
+      const bar = document.createElement("div");
+      bar.className = "actions";
+      const save = document.createElement("button");
+      save.type = "submit";
+      save.className = "btn sm primary";
+      save.textContent = "Save";
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "btn sm ghost";
+      cancel.textContent = "Cancel";
+      cancel.onclick = () => { form.remove(); actions.hidden = false; };
+      bar.append(save, cancel);
+      form.append(err, bar);
+      form.onsubmit = async (ev) => {
+        ev.preventDefault();
+        err.hidden = true;
+        const body = new URLSearchParams();
+        body.set("title", tIn.value);
+        if (bIn) body.set("body", bIn.value);
+        const r = await fetch(`/items/${edit.dataset.id}/edit`, { method: "POST", headers: XHR, body });
+        if (r.status === 401) return (location.href = "/login");
+        if (!r.ok) { err.textContent = (await r.text()).trim() || "Failed to update"; err.hidden = false; return; }
+        refresh();
+      };
+      card.append(form);
+      tIn.focus();
       return;
     }
     const del = e.target.closest(".del");
@@ -186,4 +282,20 @@
       if (r.ok || r.status === 204) refresh();
     }
   });
+
+  $("#feed").addEventListener("toggle", async (e) => {
+    const det = e.target;
+    if (!det.matches || !det.matches("details.text-prev") || !det.open || det.dataset.loaded) return;
+    const pre = det.querySelector("pre");
+    try {
+      const r = await fetch(det.dataset.src, { headers: XHR });
+      if (r.status === 401) return (location.href = "/login");
+      if (!r.ok) { pre.textContent = "Preview unavailable."; return; }
+      const txt = await r.text();
+      pre.textContent = txt.length > 65536 ? txt.slice(0, 65536) + "\n… (truncated)" : txt;
+      det.dataset.loaded = "1";
+    } catch {
+      pre.textContent = "Failed to load preview.";
+    }
+  }, true);
 })();

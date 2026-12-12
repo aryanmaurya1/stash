@@ -112,6 +112,8 @@ func (a *App) routes() http.Handler {
 	mux.HandleFunc("POST /items", a.auth.Require(a.create))
 	mux.HandleFunc("GET /items/{id}/download", a.auth.Require(a.download))
 	mux.HandleFunc("GET /items/{id}/preview", a.auth.Require(a.preview))
+	mux.HandleFunc("POST /items/{id}/edit", a.auth.Require(a.edit))
+	mux.HandleFunc("POST /items/{id}/pin", a.auth.Require(a.pin))
 	mux.HandleFunc("POST /items/{id}/delete", a.auth.Require(a.delete))
 	return secureHeaders(mux)
 }
@@ -150,10 +152,10 @@ func (a *App) feed(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "internal error", 500)
 		return
 	}
-	all, sn, no, fi := a.store.Counts()
+	all, sn, no, fi, sec := a.store.Counts()
 	data := map[string]any{
 		"Items": items, "Type": typ, "Q": q, "User": a.auth.user,
-		"All": all, "Snippets": sn, "Notes": no, "Files": fi,
+		"All": all, "Snippets": sn, "Notes": no, "Files": fi, "Secrets": sec,
 	}
 	name := "index.html"
 	if r.URL.Query().Get("partial") == "1" {
@@ -180,7 +182,7 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 	}
 	var err error
 	switch typ {
-	case TypeSnippet, TypeNote:
+	case TypeSnippet, TypeNote, TypeSecret:
 		body := r.FormValue("body")
 		if strings.TrimSpace(body) == "" {
 			http.Error(w, "text is empty", http.StatusBadRequest)
@@ -314,6 +316,10 @@ func mediaKind(filename string) string {
 		return "image"
 	case ".mp4", ".webm", ".mov", ".m4v", ".ogv":
 		return "video"
+	case ".mp3", ".wav", ".ogg", ".m4a", ".flac", ".aac", ".opus":
+		return "audio"
+	case ".txt", ".md", ".json", ".log", ".csv", ".yaml", ".yml", ".toml", ".ini", ".sh", ".ps1", ".xml", ".env":
+		return "text"
 	default:
 		return ""
 	}
@@ -324,7 +330,8 @@ func (a *App) preview(w http.ResponseWriter, r *http.Request) {
 	if it == nil {
 		return
 	}
-	if it.Type != TypeFile || mediaKind(it.Filename) == "" {
+	kind := mediaKind(it.Filename)
+	if it.Type != TypeFile || kind == "" {
 		http.NotFound(w, r)
 		return
 	}
@@ -334,12 +341,61 @@ func (a *App) preview(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "file unavailable", 500)
 		return
 	}
-	if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(it.Filename))); ct != "" {
+	if kind == "text" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	} else if ct := mime.TypeByExtension(strings.ToLower(filepath.Ext(it.Filename))); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("inline", map[string]string{"filename": it.Filename}))
 	w.Header().Set("Cache-Control", "private, max-age=3600")
 	http.ServeContent(w, r, it.Filename, it.CreatedAt, bytes.NewReader(data))
+}
+
+func (a *App) edit(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", 400)
+		return
+	}
+	title := strings.TrimSpace(r.FormValue("title"))
+	if len(title) > 200 {
+		title = title[:200]
+	}
+	body := r.FormValue("body")
+	if it.Type != TypeFile && strings.TrimSpace(body) == "" {
+		http.Error(w, "Body is required", 400)
+		return
+	}
+	if err := a.store.Update(it.ID, title, body); err != nil {
+		log.Println("update:", err)
+		http.Error(w, "internal error", 500)
+		return
+	}
+	if r.Header.Get("X-Requested-With") != "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+func (a *App) pin(w http.ResponseWriter, r *http.Request) {
+	it := a.item(w, r)
+	if it == nil {
+		return
+	}
+	if err := a.store.TogglePin(it.ID); err != nil {
+		log.Println("pin:", err)
+		http.Error(w, "internal error", 500)
+		return
+	}
+	if r.Header.Get("X-Requested-With") != "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) delete(w http.ResponseWriter, r *http.Request) {
