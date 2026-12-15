@@ -29,10 +29,19 @@ type SessionStore interface {
 	DeleteSession(idHash string) error
 }
 
+type SessionMetaStore interface {
+	CreateSessionWithMeta(idHash, user, label string, exp time.Time) error
+}
+
+type APITokenStore interface {
+	ValidAPIToken(tokenHash string) bool
+}
+
 type Auth struct {
 	user           string
 	pwHash         string
 	macKey         []byte
+	apiTokenMAC    []byte
 	sessions       SessionStore
 	trustedProxies []netip.Prefix
 	mu             sync.Mutex
@@ -68,6 +77,57 @@ func NewAuth(user, pwHash string, macKey []byte, sessions SessionStore, trustedP
 	}
 }
 
+func (a *Auth) computeMAC(domain, val string) []byte {
+	m := hmac.New(sha256.New, a.macKey)
+	m.Write([]byte(domain))
+	m.Write([]byte(val))
+	return m.Sum(nil)
+}
+
+// SetAPIToken enables optional headless Bearer token authentication (e.g. for curl / stash -push).
+func (a *Auth) SetAPIToken(tok string) {
+	tok = strings.TrimSpace(tok)
+	if tok == "" {
+		a.apiTokenMAC = nil
+		return
+	}
+	a.apiTokenMAC = a.computeMAC("api-token:", tok)
+}
+
+func (a *Auth) HasAPIToken() bool {
+	return len(a.apiTokenMAC) > 0
+}
+
+func (a *Auth) HashAPIToken(tok string) string {
+	return base64.RawURLEncoding.EncodeToString(a.computeMAC("api-token:", tok))
+}
+
+func (a *Auth) checkBearer(r *http.Request) (present bool, valid bool) {
+	hdr := strings.TrimSpace(r.Header.Get("Authorization"))
+	if hdr == "" {
+		return false, false
+	}
+	if len(hdr) < 7 || !strings.EqualFold(hdr[:7], "Bearer ") {
+		return true, false
+	}
+	cand := strings.TrimSpace(hdr[7:])
+	if cand == "" {
+		return true, false
+	}
+	if len(a.apiTokenMAC) > 0 {
+		got := a.computeMAC("api-token:", cand)
+		if subtle.ConstantTimeCompare(got, a.apiTokenMAC) == 1 {
+			return true, true
+		}
+	}
+	if ts, ok := a.sessions.(APITokenStore); ok {
+		if ts.ValidAPIToken(a.HashAPIToken(cand)) {
+			return true, true
+		}
+	}
+	return true, false
+}
+
 func (a *Auth) hashToken(tok string) string {
 	m := hmac.New(sha256.New, a.macKey)
 	m.Write([]byte(tok))
@@ -87,6 +147,18 @@ func (a *Auth) valid(tok string) bool {
 		return false
 	}
 	return a.sessions.ValidSession(a.hashToken(tok), a.user)
+}
+
+func (a *Auth) CurrentSessionHash(r *http.Request) string {
+	c, err := r.Cookie(cookieName)
+	if err != nil || c.Value == "" {
+		return ""
+	}
+	h := a.hashToken(c.Value)
+	if a.sessions != nil && a.sessions.ValidSession(h, a.user) {
+		return h
+	}
+	return ""
 }
 
 func parseRemoteIP(remoteAddr string) (netip.Addr, bool) {
@@ -165,9 +237,43 @@ func (a *Auth) loggedIn(r *http.Request) bool {
 	return err == nil && a.valid(c.Value)
 }
 
-// Require wraps a handler, redirecting unauthenticated users to /login and
-// rejecting cross-site state-changing requests.
+// Require wraps a handler, authenticating via Bearer API token or session cookie,
+// redirecting unauthenticated browser GETs to /login and rejecting cross-site cookie mutations.
 func (a *Auth) Require(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if hasBearer, okBearer := a.checkBearer(r); hasBearer {
+			ip := a.clientIP(r)
+			if a.throttled(ip) {
+				http.Error(w, "too many attempts", http.StatusTooManyRequests)
+				return
+			}
+			if !okBearer {
+				a.fail(ip)
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next(w, r)
+			return
+		}
+		if !a.loggedIn(r) {
+			if r.Method == http.MethodGet && r.Header.Get("X-Requested-With") == "" {
+				http.Redirect(w, r, "/login", http.StatusSeeOther)
+			} else {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+			}
+			return
+		}
+		if !a.sameOrigin(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// RequireSession strictly requires a valid logged-in browser session cookie and same-origin headers
+// (disallowing Bearer API tokens from minting new keys or managing sessions).
+func (a *Auth) RequireSession(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !a.loggedIn(r) {
 			if r.Method == http.MethodGet && r.Header.Get("X-Requested-With") == "" {
@@ -178,6 +284,25 @@ func (a *Auth) Require(next http.HandlerFunc) http.HandlerFunc {
 			return
 		}
 		if !a.sameOrigin(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	}
+}
+
+// RequireShareTarget authenticates PWA Web Share Target POST navigations initiated by the OS share sheet
+// (where browsers send Sec-Fetch-Site: none and Sec-Fetch-Mode: navigate) or same-origin submissions.
+func (a *Auth) RequireShareTarget(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.loggedIn(r) {
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
+			return
+		}
+		sfs := r.Header.Get("Sec-Fetch-Site")
+		sfm := r.Header.Get("Sec-Fetch-Mode")
+		osShare := sfs == "none" && (sfm == "navigate" || sfm == "")
+		if !osShare && !a.sameOrigin(r) {
 			http.Error(w, "forbidden", http.StatusForbidden)
 			return
 		}
@@ -255,7 +380,6 @@ func (a *Auth) fail(ip string) {
 	if len(a.fails) >= maxTrackedIPs {
 		a.pruneLocked(now.Add(-failWindow))
 		if len(a.fails) >= maxTrackedIPs {
-			// Evict an arbitrary entry to keep memory strictly bounded.
 			for k := range a.fails {
 				delete(a.fails, k)
 				break
@@ -263,6 +387,43 @@ func (a *Auth) fail(ip string) {
 		}
 	}
 	a.fails[ip] = append(a.fails[ip], now)
+}
+
+func summarizeSessionLabel(ua, ip string) string {
+	browser := "Browser"
+	switch {
+	case strings.Contains(ua, "Edg/"):
+		browser = "Edge"
+	case strings.Contains(ua, "Firefox/"):
+		browser = "Firefox"
+	case strings.Contains(ua, "Chrome/") && !strings.Contains(ua, "Edg/"):
+		browser = "Chrome"
+	case strings.Contains(ua, "Safari/") && !strings.Contains(ua, "Chrome/"):
+		browser = "Safari"
+	case strings.Contains(ua, "curl/"):
+		browser = "curl"
+	}
+	plat := ""
+	switch {
+	case strings.Contains(ua, "Android"):
+		plat = "Android"
+	case strings.Contains(ua, "iPhone") || strings.Contains(ua, "iPad"):
+		plat = "iOS"
+	case strings.Contains(ua, "Windows"):
+		plat = "Windows"
+	case strings.Contains(ua, "Mac OS X") || strings.Contains(ua, "Macintosh"):
+		plat = "macOS"
+	case strings.Contains(ua, "Linux"):
+		plat = "Linux"
+	}
+	who := browser
+	if plat != "" {
+		who += " on " + plat
+	}
+	if ip != "" {
+		return who + " · " + ip
+	}
+	return who
 }
 
 func (a *Auth) Login(w http.ResponseWriter, r *http.Request, render func(msg string)) {
@@ -277,7 +438,6 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request, render func(msg str
 		return
 	}
 	u, p := r.FormValue("username"), r.FormValue("password")
-	// always verify the hash to keep timing uniform
 	okPw := verifyPassword(p, a.pwHash)
 	okUser := subtle.ConstantTimeCompare([]byte(u), []byte(a.user)) == 1
 	if !okPw || !okUser {
@@ -293,7 +453,15 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request, render func(msg str
 	}
 	exp := time.Now().Add(sessionTTL)
 	if a.sessions != nil {
-		if err := a.sessions.CreateSession(a.hashToken(tok), a.user, exp); err != nil {
+		idHash := a.hashToken(tok)
+		label := summarizeSessionLabel(r.UserAgent(), ip)
+		var serr error
+		if ms, ok := a.sessions.(SessionMetaStore); ok {
+			serr = ms.CreateSessionWithMeta(idHash, a.user, label, exp)
+		} else {
+			serr = a.sessions.CreateSession(idHash, a.user, exp)
+		}
+		if serr != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}

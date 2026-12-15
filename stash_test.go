@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 )
 
@@ -654,5 +656,506 @@ func TestImageThumbnail(t *testing.T) {
 	blobs, _ = os.ReadDir(filepath.Join(dir, "blobs"))
 	if len(blobs) != 0 {
 		t.Fatalf("expected 0 blobs after delete, got %d", len(blobs))
+	}
+}
+
+func TestStreamReadAt(t *testing.T) {
+	k, _ := deriveKeys("readat-secret-key")
+	aad := []byte("blob:readat.bin")
+	for _, sz := range []int{streamChunkSize, streamChunkSize*2 + 517} {
+		payload := make([]byte, sz)
+		for i := range payload {
+			payload[i] = byte((i*31 + 7) & 0xff)
+		}
+		p := filepath.Join(t.TempDir(), "blob.bin")
+		f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := sealStream(k, aad, f, bytes.NewReader(payload)); err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+
+		rf, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sr, err := openStreamFile(k, aad, rf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Cross-chunk ReadAt spanning chunk 0 and chunk 1
+		off := int64(streamChunkSize - 37)
+		buf := make([]byte, 128)
+		n, err := sr.ReadAt(buf, off)
+		if int64(n) != min(int64(128), int64(sz)-off) {
+			t.Fatalf("ReadAt(%d): n=%d err=%v", sz, n, err)
+		}
+		if !bytes.Equal(buf[:n], payload[off:off+int64(n)]) {
+			t.Fatalf("ReadAt(%d): content mismatch across chunk boundary", sz)
+		}
+		sr.Close()
+	}
+}
+
+func TestQRGeneratorAndEndpoint(t *testing.T) {
+	for _, length := range []int{1, 17, 53, 134, 271, 520, MaxQRBytes} {
+		msg := bytes.Repeat([]byte("Q"), length)
+		svg, err := RenderQRSVG(msg)
+		if err != nil {
+			t.Fatalf("RenderQRSVG(%d): %v", length, err)
+		}
+		if !bytes.HasPrefix(svg, []byte("<svg")) || !bytes.Contains(svg, []byte("<path")) {
+			t.Fatalf("invalid SVG output for len=%d", length)
+		}
+	}
+	if _, err := RenderQRSVG(bytes.Repeat([]byte("X"), MaxQRBytes+1)); err != ErrQRTooLong {
+		t.Fatalf("expected ErrQRTooLong, got %v", err)
+	}
+
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+	b, ct := form(map[string]string{"type": "snippet", "title": "WiFi", "body": "WIFI:S:Home;T:WPA;P:secret;;"}, "", nil)
+	do(srv, c, "POST", "/items", b, ct)
+
+	qw := do(srv, c, "GET", "/items/1/qr", nil, "")
+	if qw.Code != 200 || !strings.HasPrefix(qw.Header().Get("Content-Type"), "image/svg+xml") || !strings.Contains(qw.Body.String(), "<svg") {
+		t.Fatalf("qr endpoint failed: code=%d ct=%q", qw.Code, qw.Header().Get("Content-Type"))
+	}
+}
+
+func TestTTLExpirationAndBurnAfterRead(t *testing.T) {
+	a, dir := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	// 1. Expired file item must be purged along with its encrypted blob on disk
+	idExp, err := a.store.AddFileOpts("Temp", "expired.txt", strings.NewReader("GONE-SOON"), ItemOpts{
+		ExpiresAt: a.store.nowMinusForTest(),
+	})
+	if err != nil || idExp == 0 {
+		t.Fatalf("AddFileOpts expired: %v", err)
+	}
+	if _, err := a.store.Get(idExp); err == nil {
+		t.Fatal("expected expired item to be purged on Get")
+	}
+	if blobs, _ := os.ReadDir(filepath.Join(dir, "blobs")); len(blobs) != 0 {
+		t.Fatalf("expected expired blob removed from disk, got %d", len(blobs))
+	}
+
+	// 2. Burn-after-read text item must NOT appear in feed DOM plaintext, requires ?burn=1, and self-destructs
+	b, ct := form(map[string]string{"type": "snippet", "title": "OneTime", "body": "BURN-PAYLOAD-777", "burn": "1"}, "", nil)
+	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+		t.Fatal("create burn text", w.Code)
+	}
+	feed := do(srv, c, "GET", "/", nil, "").Body.String()
+	if strings.Contains(feed, "BURN-PAYLOAD-777") {
+		t.Fatal("burn-after-read plaintext leaked in feed HTML")
+	}
+	var burnID string
+	items, _, _ := a.store.List("", "", 10, 0)
+	if len(items) != 1 {
+		t.Fatalf("expected 1 item, got %d", len(items))
+	}
+	burnID = filepath.Base(strings.TrimSpace(itoa64(items[0].ID)))
+
+	if w := do(srv, c, "GET", "/items/"+burnID+"/body", nil, ""); w.Code != http.StatusConflict {
+		t.Fatalf("expected 409 without ?burn=1, got %d", w.Code)
+	}
+	bw := do(srv, c, "GET", "/items/"+burnID+"/body?burn=1", nil, "")
+	if bw.Code != 200 || bw.Body.String() != "BURN-PAYLOAD-777" || bw.Header().Get("X-Stash-Burned") != "1" {
+		t.Fatalf("burn body read failed: code=%d body=%q", bw.Code, bw.Body.String())
+	}
+	if w := do(srv, c, "GET", "/items/"+burnID+"/body?burn=1", nil, ""); w.Code != 404 {
+		t.Fatalf("expected 404 after burn, got %d", w.Code)
+	}
+
+	// 3. Burn-after-read file item blocks preview and deletes blob after first download
+	fb, fct := form(map[string]string{"type": "file", "title": "BurnKey", "burn": "1"}, "id_ed25519", []byte("SSH-PRIVATE-BURN-KEY"))
+	if w := do(srv, c, "POST", "/items", fb, fct); w.Code != 303 {
+		t.Fatal("create burn file", w.Code)
+	}
+	items, _, _ = a.store.List("", "", 10, 0)
+	fID := itoa64(items[0].ID)
+	if w := do(srv, c, "GET", "/items/"+fID+"/preview", nil, ""); w.Code != 404 {
+		t.Fatalf("burn file should block preview, got %d", w.Code)
+	}
+	dw := do(srv, c, "GET", "/items/"+fID+"/download", nil, "")
+	if dw.Code != 200 || dw.Body.String() != "SSH-PRIVATE-BURN-KEY" {
+		t.Fatalf("burn file download failed: %d", dw.Code)
+	}
+	if w := do(srv, c, "GET", "/items/"+fID+"/download", nil, ""); w.Code != 404 {
+		t.Fatalf("expected 404 on second download of burned file, got %d", w.Code)
+	}
+	if blobs, _ := os.ReadDir(filepath.Join(dir, "blobs")); len(blobs) != 0 {
+		t.Fatalf("expected burned file blob deleted from disk, got %d", len(blobs))
+	}
+}
+
+func (s *Store) nowMinusForTest() (t time.Time) {
+	return time.Now().Add(-5 * time.Second)
+}
+
+func itoa64(v int64) string {
+	var b [20]byte
+	i := len(b)
+	if v == 0 {
+		return "0"
+	}
+	for v > 0 {
+		i--
+		b[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(b[i:])
+}
+
+func TestTagsSortingFilteredCountsAndChecklist(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	b1, ct1 := form(map[string]string{"type": "snippet", "title": "Zeta", "body": "short", "tags": "#SSH, Prod"}, "", nil)
+	do(srv, c, "POST", "/items", b1, ct1)
+
+	mdBody := "# Runbook\n- [ ] First task\n```\n- [ ] Ignored fenced task\n```\n- [x] Second task"
+	b2, ct2 := form(map[string]string{"type": "note", "title": "Alpha", "body": mdBody, "tags": "prod, ops"}, "", nil)
+	do(srv, c, "POST", "/items", b2, ct2)
+
+	// Tag filter (?tag=ssh -> only Zeta)
+	tagFeed := do(srv, c, "GET", "/?tag=ssh", nil, "").Body.String()
+	if !strings.Contains(tagFeed, "Zeta") || strings.Contains(tagFeed, "Alpha") {
+		t.Fatal("tag filter failed")
+	}
+
+	// Filtered tab counts (?partial=tabs&tag=ssh -> All 1)
+	tabsHTML := do(srv, c, "GET", "/?partial=tabs&tag=ssh", nil, "").Body.String()
+	if !strings.Contains(tabsHTML, `All <span class="cnt">1</span>`) {
+		t.Fatalf("filtered tabs count mismatch: %s", tabsHTML)
+	}
+
+	// Sort by title A-Z (Alpha before Zeta)
+	sortedFeed := do(srv, c, "GET", "/?sort=title", nil, "").Body.String()
+	if !(strings.Index(sortedFeed, "Alpha") < strings.Index(sortedFeed, "Zeta")) {
+		t.Fatal("sort=title failed")
+	}
+
+	// Interactive checklist toggle: index 0 toggles First task -> [x], index 1 toggles Second task -> [ ] (skipping fenced block!)
+	if w := do(srv, c, "POST", "/items/2/toggle-task", []byte("index=0"), "application/x-www-form-urlencoded"); w.Code != 204 {
+		t.Fatalf("toggle task 0: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(srv, c, "POST", "/items/2/toggle-task", []byte("index=1"), "application/x-www-form-urlencoded"); w.Code != 204 {
+		t.Fatalf("toggle task 1: %d %s", w.Code, w.Body.String())
+	}
+	it, err := a.store.Get(2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantBody := "# Runbook\n- [x] First task\n```\n- [ ] Ignored fenced task\n```\n- [ ] Second task"
+	if it.Body != wantBody {
+		t.Fatalf("toggled markdown mismatch:\ngot:  %q\nwant: %q", it.Body, wantBody)
+	}
+}
+
+func TestZipBrowserAndExpandedPreviews(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	// Upload folder (.zip)
+	var b bytes.Buffer
+	m := multipart.NewWriter(&b)
+	m.WriteField("type", "folder")
+	m.WriteField("name", "bundle")
+	for p, content := range map[string]string{"bundle/main.go": "package main", "bundle/sub/readme.md": "# Hello"} {
+		m.WriteField("paths", p)
+		fw, _ := m.CreateFormFile("files", "x")
+		fw.Write([]byte(content))
+	}
+	m.Close()
+	do(srv, c, "POST", "/items", b.Bytes(), m.FormDataContentType())
+
+	zw := do(srv, c, "GET", "/items/1/zip", nil, "")
+	if zw.Code != 200 || !strings.Contains(zw.Body.String(), "bundle/main.go") || !strings.Contains(zw.Body.String(), "bundle/sub/readme.md") {
+		t.Fatalf("zip list failed: code=%d body=%s", zw.Code, zw.Body.String())
+	}
+	ew := do(srv, c, "GET", "/items/1/zip/entry?name="+url.QueryEscape("bundle/main.go"), nil, "")
+	if ew.Code != 200 || ew.Body.String() != "package main" || !strings.Contains(ew.Header().Get("Content-Disposition"), "main.go") {
+		t.Fatalf("zip single entry download failed: code=%d body=%q", ew.Code, ew.Body.String())
+	}
+
+	// Upload Dockerfile & PDF to verify expanded safe MIME handling
+	db, dct := form(map[string]string{"type": "file"}, "Dockerfile", []byte("FROM scratch"))
+	do(srv, c, "POST", "/items", db, dct)
+	pw := do(srv, c, "GET", "/items/2/preview", nil, "")
+	if pw.Code != 200 || !strings.HasPrefix(pw.Header().Get("Content-Type"), "text/plain") || pw.Body.String() != "FROM scratch" {
+		t.Fatalf("Dockerfile preview failed: %d %q", pw.Code, pw.Header().Get("Content-Type"))
+	}
+
+	pb, pct := form(map[string]string{"type": "file"}, "doc.pdf", []byte("%PDF-1.7 fake"))
+	do(srv, c, "POST", "/items", pb, pct)
+	pdfW := do(srv, c, "GET", "/items/3/preview", nil, "")
+	if pdfW.Code != 200 || pdfW.Header().Get("Content-Type") != "application/pdf" || pdfW.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("PDF preview headers failed: code=%d ct=%q xfo=%q", pdfW.Code, pdfW.Header().Get("Content-Type"), pdfW.Header().Get("X-Frame-Options"))
+	}
+}
+
+func TestScopedSharesBotSafe(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	b, ct := form(map[string]string{"type": "secret", "title": "DeployToken", "body": "SHARED-SECRET-9000"}, "", nil)
+	do(srv, c, "POST", "/items", b, ct)
+
+	tok, sh, err := a.store.CreateShare(1, time.Hour, 1)
+	if err != nil || sh.ID == 0 {
+		t.Fatalf("CreateShare: %v", err)
+	}
+
+	// Unauthenticated GETs (e.g. chat link-preview bots) must NOT leak secret or consume the 1 view
+	for i := 0; i < 3; i++ {
+		gw := do(srv, nil, "GET", "/s/"+tok, nil, "")
+		if gw.Code != 200 || strings.Contains(gw.Body.String(), "SHARED-SECRET-9000") {
+			t.Fatalf("GET share landing leaked or failed on hit %d: code=%d", i, gw.Code)
+		}
+	}
+
+	// Share QR works publicly while valid
+	if qrw := do(srv, nil, "GET", "/s/"+tok+"?qr=1", nil, ""); qrw.Code != 200 || !strings.Contains(qrw.Body.String(), "<svg") {
+		t.Fatalf("share QR failed: %d", qrw.Code)
+	}
+
+	// First POST consumes the one-time share and reveals plaintext
+	cw := do(srv, nil, "POST", "/s/"+tok+"?raw=1", nil, "")
+	if cw.Code != 200 || cw.Body.String() != "SHARED-SECRET-9000" {
+		t.Fatalf("consume share failed: code=%d body=%q", cw.Code, cw.Body.String())
+	}
+
+	// Second POST or GET must return 404
+	if w := do(srv, nil, "POST", "/s/"+tok+"?raw=1", nil, ""); w.Code != 404 {
+		t.Fatalf("expected 404 on exhausted one-time share, got %d", w.Code)
+	}
+}
+
+func TestBearerAPITokenPWAShareTargetSessionsAndBackup(t *testing.T) {
+	a, _ := testApp(t)
+	a.auth.SetAPIToken("cli-super-token-0123456789")
+	srv := a.routes()
+
+	// 1. Headless Bearer API token push (no cookie, no Origin header required)
+	b, ct := form(map[string]string{"type": "snippet", "title": "FromCLI", "body": "CLI-PIPE-DATA", "tags": "cli"}, "", nil)
+	r := httptest.NewRequest("POST", "/items", bytes.NewReader(b))
+	r.Header.Set("Content-Type", ct)
+	r.Header.Set("Authorization", "Bearer wrong-token")
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	if w.Code != 401 {
+		t.Fatalf("expected 401 on wrong bearer token, got %d", w.Code)
+	}
+
+	r2 := httptest.NewRequest("POST", "/items", bytes.NewReader(b))
+	r2.Header.Set("Content-Type", ct)
+	r2.Header.Set("Authorization", "Bearer cli-super-token-0123456789")
+	w2 := httptest.NewRecorder()
+	srv.ServeHTTP(w2, r2)
+	if w2.Code != 201 || !strings.Contains(w2.Body.String(), `"id":1`) {
+		t.Fatalf("bearer push failed: code=%d body=%s", w2.Code, w2.Body.String())
+	}
+
+	// 2. PWA Web Share Target allows OS navigate (Sec-Fetch-Site: none) and blocks cross-site
+	c1 := login(t, srv)
+	c2 := login(t, srv) // second session
+
+	var sb bytes.Buffer
+	mw := multipart.NewWriter(&sb)
+	mw.WriteField("title", "Shared Article")
+	mw.WriteField("url", "https://example.org/post")
+	mw.Close()
+
+	badShare := httptest.NewRequest("POST", "/share-target", bytes.NewReader(sb.Bytes()))
+	badShare.Header.Set("Content-Type", mw.FormDataContentType())
+	badShare.Header.Set("Sec-Fetch-Site", "cross-site")
+	badShare.AddCookie(c1)
+	bw := httptest.NewRecorder()
+	srv.ServeHTTP(bw, badShare)
+	if bw.Code != 403 {
+		t.Fatalf("expected 403 for cross-site share-target, got %d", bw.Code)
+	}
+
+	osShare := httptest.NewRequest("POST", "/share-target", bytes.NewReader(sb.Bytes()))
+	osShare.Header.Set("Content-Type", mw.FormDataContentType())
+	osShare.Header.Set("Sec-Fetch-Site", "none")
+	osShare.Header.Set("Sec-Fetch-Mode", "navigate")
+	osShare.AddCookie(c1)
+	ow := httptest.NewRecorder()
+	srv.ServeHTTP(ow, osShare)
+	if ow.Code != 303 {
+		t.Fatalf("expected 303 for OS share-target, got %d", ow.Code)
+	}
+
+	// 3. Vault status & Revoke all other sessions
+	stW := do(srv, c1, "GET", "/vault/status", nil, "")
+	if stW.Code != 200 || !strings.Contains(stW.Body.String(), `"active_sessions":2`) {
+		t.Fatalf("vault status failed: code=%d body=%s", stW.Code, stW.Body.String())
+	}
+	if rw := do(srv, c1, "POST", "/vault/sessions/revoke-others", nil, ""); rw.Code != 200 {
+		t.Fatalf("revoke-others failed: %d", rw.Code)
+	}
+	if do(srv, c1, "GET", "/", nil, "").Code != 200 {
+		t.Fatal("current session c1 should remain valid")
+	}
+	if do(srv, c2, "GET", "/", nil, "").Code != 303 {
+		t.Fatal("other session c2 should have been revoked")
+	}
+
+	// 4. Encrypted backup zip contains stash.db and zero plaintext
+	fb, fct := form(map[string]string{"type": "file"}, "secret.bin", []byte("BACKUP-SECRET-BLOB-DATA"))
+	do(srv, c1, "POST", "/items", fb, fct)
+
+	bkpW := do(srv, c1, "GET", "/vault/backup", nil, "")
+	if bkpW.Code != 200 || bkpW.Header().Get("Content-Type") != "application/zip" {
+		t.Fatalf("backup failed: code=%d ct=%q", bkpW.Code, bkpW.Header().Get("Content-Type"))
+	}
+	zr, err := zip.NewReader(bytes.NewReader(bkpW.Body.Bytes()), int64(bkpW.Body.Len()))
+	if err != nil {
+		t.Fatalf("open backup zip: %v", err)
+	}
+	var hasDB, hasBlob bool
+	for _, zf := range zr.File {
+		if zf.Name == "stash.db" {
+			hasDB = true
+		}
+		if strings.HasPrefix(zf.Name, "blobs/") {
+			hasBlob = true
+		}
+		rc, _ := zf.Open()
+		raw, _ := io.ReadAll(rc)
+		rc.Close()
+		if bytes.Contains(raw, []byte("CLI-PIPE-DATA")) || bytes.Contains(raw, []byte("BACKUP-SECRET-BLOB-DATA")) {
+			t.Fatalf("plaintext leaked inside encrypted backup entry %s", zf.Name)
+		}
+	}
+	if !hasDB || !hasBlob {
+		t.Fatalf("backup zip missing entries: hasDB=%v hasBlob=%v", hasDB, hasBlob)
+	}
+}
+
+func TestFileSectionPills(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	uploads := []struct {
+		name, title string
+	}{
+		{"diagram.png", "ArchImg"},
+		{"spec.pdf", "SpecDoc"},
+		{"clip.mp4", "DemoVid"},
+		{"backup.tar.gz", "TarArch"},
+		{"id_ed25519", "RawKey"},
+	}
+	for _, u := range uploads {
+		b, ct := form(map[string]string{"type": "file", "title": u.title}, u.name, []byte("DATA-"+u.name))
+		if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+			t.Fatalf("upload %s: %d", u.name, w.Code)
+		}
+	}
+
+	checks := []struct {
+		sec, want, notWant string
+	}{
+		{"image", "ArchImg", "SpecDoc"},
+		{"document", "SpecDoc", "ArchImg"},
+		{"media", "DemoVid", "SpecDoc"},
+		{"archive", "TarArch", "RawKey"},
+	}
+	for _, tc := range checks {
+		html := do(srv, c, "GET", "/?type="+tc.sec, nil, "").Body.String()
+		if !strings.Contains(html, tc.want) || strings.Contains(html, tc.notWant) {
+			t.Fatalf("section %q filter failed: expected %q without %q", tc.sec, tc.want, tc.notWant)
+		}
+	}
+	tabs := do(srv, c, "GET", "/?partial=tabs", nil, "").Body.String()
+	for _, wantPill := range []string{
+		`Images <span class="cnt">1</span>`,
+		`Documents <span class="cnt">1</span>`,
+		`Media <span class="cnt">1</span>`,
+		`Archives <span class="cnt">1</span>`,
+		`Files <span class="cnt">5</span>`,
+		`All <span class="cnt">5</span>`,
+	} {
+		if !strings.Contains(tabs, wantPill) {
+			t.Fatalf("tabs output missing %q:\n%s", wantPill, tabs)
+		}
+	}
+}
+
+func TestUIManagedAPITokens(t *testing.T) {
+	a, dir := testApp(t)
+	srv := a.routes()
+	c := login(t, srv)
+
+	// 1. Generate a named CLI API key via Vault UI endpoint
+	tw := do(srv, c, "POST", "/vault/tokens", []byte("name=Prod+VPS"), "application/x-www-form-urlencoded")
+	if tw.Code != 201 {
+		t.Fatalf("create token failed: %d %s", tw.Code, tw.Body.String())
+	}
+	var created struct {
+		Token string       `json:"token"`
+		Info  APITokenInfo `json:"info"`
+	}
+	if err := json.Unmarshal(tw.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(created.Token, "stsh_") || len(created.Token) < 40 || created.Info.Name != "Prod VPS" {
+		t.Fatalf("unexpected token response: %+v", created)
+	}
+
+	// 2. Raw token must NEVER be stored in SQLite or leaked by /vault/status
+	dbBytes, _ := os.ReadFile(filepath.Join(dir, "stash.db"))
+	if bytes.Contains(dbBytes, []byte(created.Token)) {
+		t.Fatal("raw API token was stored in plaintext in stash.db")
+	}
+	stW := do(srv, c, "GET", "/vault/status", nil, "")
+	if stW.Code != 200 || strings.Contains(stW.Body.String(), created.Token) || !strings.Contains(stW.Body.String(), "Prod VPS") {
+		t.Fatalf("vault status leaked raw token or missed label: %s", stW.Body.String())
+	}
+
+	// 3. Generated key authenticates headless Bearer CLI uploads (no cookie / Origin needed)
+	b, ct := form(map[string]string{"type": "snippet", "title": "HeadlessPush", "body": "PUSHED-WITH-UI-KEY"}, "", nil)
+	pushReq := httptest.NewRequest("POST", "/items", bytes.NewReader(b))
+	pushReq.Header.Set("Content-Type", ct)
+	pushReq.Header.Set("Authorization", "Bearer "+created.Token)
+	pushW := httptest.NewRecorder()
+	srv.ServeHTTP(pushW, pushReq)
+	if pushW.Code != 201 {
+		t.Fatalf("bearer upload with UI key failed: %d %s", pushW.Code, pushW.Body.String())
+	}
+
+	// 4. Bearer token itself must NOT be allowed to mint new API keys or access /vault/status (RequireSession)
+	escReq := httptest.NewRequest("POST", "/vault/tokens", strings.NewReader("name=Backdoor"))
+	escReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	escReq.Header.Set("Authorization", "Bearer "+created.Token)
+	escW := httptest.NewRecorder()
+	srv.ServeHTTP(escW, escReq)
+	if escW.Code != 401 {
+		t.Fatalf("expected Bearer token to be rejected on session-only /vault/tokens, got %d", escW.Code)
+	}
+
+	// 5. Revoke key from Vault UI -> subsequent Bearer requests immediately fail with 401
+	revW := do(srv, c, "POST", "/vault/tokens/"+itoa64(created.Info.ID)+"/revoke", nil, "")
+	if revW.Code != 204 {
+		t.Fatalf("revoke token failed: %d", revW.Code)
+	}
+	pushReq2 := httptest.NewRequest("POST", "/items", bytes.NewReader(b))
+	pushReq2.Header.Set("Content-Type", ct)
+	pushReq2.Header.Set("Authorization", "Bearer "+created.Token)
+	pushW2 := httptest.NewRecorder()
+	srv.ServeHTTP(pushW2, pushReq2)
+	if pushW2.Code != 401 {
+		t.Fatalf("expected 401 after revoking API key, got %d", pushW2.Code)
 	}
 }

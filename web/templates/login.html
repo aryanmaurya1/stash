@@ -9,7 +9,9 @@
 <link rel="apple-touch-icon" href="/static/icon.png">
 <link rel="manifest" href="/static/manifest.webmanifest">
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/login.js" defer></script>
 </head><body class="center">
+{{template "ambient_bg"}}
 <div class="login-shell">
   <form class="card login" method="post" action="/login">
     <div class="login-head">
@@ -31,7 +33,12 @@
       <input name="username" autocomplete="username" placeholder="admin" required autofocus>
     </label>
     <label>Password
-      <input type="password" name="password" autocomplete="current-password" placeholder="••••••••••••" required>
+      <div class="pw-wrap">
+        <input type="password" id="loginPw" name="password" autocomplete="current-password" placeholder="••••••••••••" required>
+        <button type="button" class="pw-toggle" id="togglePw" title="Show password" aria-label="Show password">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>
+        </button>
+      </div>
     </label>
     <button class="btn primary full" type="submit">Unlock Vault</button>
     <div class="login-foot">

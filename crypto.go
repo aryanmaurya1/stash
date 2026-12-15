@@ -276,6 +276,53 @@ func (s *streamReadSeeker) Seek(offset int64, whence int) (int64, error) {
 	return s.pos, nil
 }
 
+// ReadAt decrypts only the 64 KiB chunk(s) overlapping [off, off+len(p)) without mutating Seek position,
+// enabling archive/zip random access over encrypted blobs in constant memory.
+func (s *streamReadSeeker) ReadAt(p []byte, off int64) (int, error) {
+	if off < 0 {
+		return 0, errors.New("negative read offset")
+	}
+	if off >= s.plainLen {
+		return 0, io.EOF
+	}
+	if len(p) == 0 {
+		return 0, nil
+	}
+	encStride := int64(streamChunkSize + s.gcm.Overhead())
+	encBuf := make([]byte, streamChunkSize+s.gcm.Overhead())
+	var ptBuf []byte
+	var total int
+	cur := off
+	for total < len(p) && cur < s.plainLen {
+		idx := cur / streamChunkSize
+		inChunk := int(cur % streamChunkSize)
+		rem := s.plainLen - idx*streamChunkSize
+		wantPlain := int64(streamChunkSize)
+		final := false
+		if rem <= streamChunkSize {
+			wantPlain = rem
+			final = rem < streamChunkSize
+		}
+		needEnc := int(wantPlain) + s.gcm.Overhead()
+		fileOff := int64(streamHeaderLen) + idx*encStride
+		if _, err := s.f.ReadAt(encBuf[:needEnc], fileOff); err != nil {
+			return total, err
+		}
+		pt, err := s.gcm.Open(ptBuf[:0], chunkNonce(s.prefix[:], uint32(idx)), encBuf[:needEnc], chunkAAD(s.aad, uint32(idx), final))
+		if err != nil {
+			return total, err
+		}
+		ptBuf = pt
+		n := copy(p[total:], pt[inChunk:])
+		total += n
+		cur += int64(n)
+	}
+	if total < len(p) {
+		return total, io.EOF
+	}
+	return total, nil
+}
+
 func (s *streamReadSeeker) Close() error {
 	return s.f.Close()
 }
