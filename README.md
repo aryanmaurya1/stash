@@ -45,7 +45,7 @@ echo "your-strong-password" | go run . -hash
 | `STASH_DATA` | no | `data` | Directory for `stash.db` (`0600`) and encrypted `blobs/`. |
 | `STASH_MAX_UPLOAD_MB` | no | `100` | Maximum size (positive integer, MB) of an uploaded file or folder. |
 | `STASH_API_TOKEN` | no | — | Optional Bearer token (`>=16` chars) enabling headless `curl` and `stash -push` uploads. |
-| `STASH_TRUSTED_PROXY` | no | — | Comma-separated trusted proxy IPs/CIDRs (e.g. `127.0.0.1,::1`) for `X-Forwarded-For` and `X-Forwarded-Proto`. |
+| `STASH_TRUSTED_PROXY` | no | `127.0.0.1,::1` | Comma-separated trusted proxy IPs/CIDRs (or `none` to disable) for `X-Forwarded-For`, `Forwarded`, and `X-Forwarded-Proto`. |
 
 ### Headless CLI Push
 

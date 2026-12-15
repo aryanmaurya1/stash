@@ -503,6 +503,14 @@ func (s *Store) CreateSessionWithMeta(idHash, user, label string, exp time.Time)
 	return err
 }
 
+func (s *Store) UpdateSessionLabel(idHash, label string) {
+	if idHash == "" || label == "" {
+		return
+	}
+	label = truncateRunes(strings.TrimSpace(label), 120)
+	_, _ = s.db.Exec(`UPDATE sessions SET label=? WHERE id_hash=?`, label, idHash)
+}
+
 func (s *Store) ValidSession(idHash, user string) bool {
 	var exp int64
 	var gotUser string

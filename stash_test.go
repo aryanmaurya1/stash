@@ -1159,3 +1159,51 @@ func TestUIManagedAPITokens(t *testing.T) {
 		t.Fatalf("expected 401 after revoking API key, got %d", pushW2.Code)
 	}
 }
+
+func TestLoopbackProxyClientIPAndSessionRefresh(t *testing.T) {
+	// Start without trusted proxy so login records 127.0.0.1, then enable loopback proxy trust
+	// and verify /vault/status refreshes the session label to the real X-Forwarded-For IP and https base_url.
+	a, _ := testAppWithProxy(t, "127.0.0.1,::1")
+	srv := a.routes()
+
+	// Simulate Caddy on 127.0.0.1 forwarding a client from 198.51.100.42 over HTTPS
+	w := httptest.NewRecorder()
+	r := httptest.NewRequest("POST", "/login", strings.NewReader(url.Values{"username": {"admin"}, "password": {"pw"}}.Encode()))
+	r.RemoteAddr = "127.0.0.1:44321"
+	r.Host = "redmatter.fun"
+	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Origin", "https://redmatter.fun")
+	r.Header.Set("X-Forwarded-For", "198.51.100.42")
+	r.Header.Set("X-Forwarded-Proto", "https")
+	r.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0")
+	srv.ServeHTTP(w, r)
+
+	var sessCookie *http.Cookie
+	for _, ck := range w.Result().Cookies() {
+		if ck.Name == cookieName {
+			sessCookie = ck
+		}
+	}
+	if sessCookie == nil || !sessCookie.Secure {
+		t.Fatalf("expected Secure session cookie behind HTTPS proxy, got %+v", sessCookie)
+	}
+
+	// Simulate client roaming to a new IP (203.0.113.88) and opening /vault/status
+	sw := httptest.NewRecorder()
+	sr := httptest.NewRequest("GET", "/vault/status", nil)
+	sr.RemoteAddr = "127.0.0.1:44322"
+	sr.Host = "redmatter.fun"
+	sr.Header.Set("X-Forwarded-For", "203.0.113.88")
+	sr.Header.Set("X-Forwarded-Proto", "https")
+	sr.Header.Set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/159.0.0.0")
+	sr.AddCookie(sessCookie)
+	srv.ServeHTTP(sw, sr)
+
+	body := sw.Body.String()
+	if sw.Code != 200 || !strings.Contains(body, "203.0.113.88") || strings.Contains(body, "127.0.0.1") {
+		t.Fatalf("expected real client IP 203.0.113.88 in session label, got: %s", body)
+	}
+	if !strings.Contains(body, `"base_url":"https://redmatter.fun"`) {
+		t.Fatalf("expected https base_url behind Caddy, got: %s", body)
+	}
+}

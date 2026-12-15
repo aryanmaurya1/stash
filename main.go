@@ -1061,6 +1061,9 @@ func (a *App) vaultStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	curHash := a.auth.CurrentSessionHash(r)
+	if curHash != "" {
+		a.store.UpdateSessionLabel(curHash, a.auth.SessionLabel(r))
+	}
 	sessions, _ := a.store.ListSessions(curHash)
 	shares, _ := a.store.ListShares()
 	tokens, _ := a.store.ListAPITokens()
@@ -1321,7 +1324,7 @@ func main() {
 	if err != nil || maxMB <= 0 {
 		log.Fatal("STASH_MAX_UPLOAD_MB must be a positive integer")
 	}
-	trustedProxy := os.Getenv("STASH_TRUSTED_PROXY")
+	trustedProxy := env("STASH_TRUSTED_PROXY", "127.0.0.1,::1")
 	app, err := newApp(dataDir, user, pwHash, secret, maxMB<<20, trustedProxy)
 	if err != nil {
 		log.Fatal(err)

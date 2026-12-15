@@ -49,8 +49,12 @@ type Auth struct {
 }
 
 func parseTrustedProxies(spec string) []netip.Prefix {
+	trimmed := strings.TrimSpace(spec)
+	if strings.EqualFold(trimmed, "none") || strings.EqualFold(trimmed, "off") || strings.EqualFold(trimmed, "false") {
+		return nil
+	}
 	var out []netip.Prefix
-	for _, part := range strings.Split(spec, ",") {
+	for _, part := range strings.Split(trimmed, ",") {
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
@@ -211,6 +215,11 @@ func (a *Auth) clientIP(r *http.Request) string {
 				return cand.Unmap().String()
 			}
 		}
+		if fwd := r.Header.Get("Forwarded"); fwd != "" {
+			if cand, ok := parseRFC7239For(fwd, a.ipInTrusted); ok {
+				return cand.String()
+			}
+		}
 	}
 	if ok {
 		return addr.String()
@@ -218,11 +227,48 @@ func (a *Auth) clientIP(r *http.Request) string {
 	return r.RemoteAddr
 }
 
+func parseRFC7239For(hdr string, isTrusted func(netip.Addr) bool) (netip.Addr, bool) {
+	entries := strings.Split(hdr, ",")
+	for i := len(entries) - 1; i >= 0; i-- {
+		for _, param := range strings.Split(entries[i], ";") {
+			k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+			if !ok || !strings.EqualFold(k, "for") {
+				continue
+			}
+			v = strings.Trim(strings.TrimSpace(v), `"`)
+			if addr, ok := parseRemoteIP(v); ok && !isTrusted(addr) {
+				return addr, true
+			}
+			// Bracketed IPv6 without port: "[2001:db8::1]"
+			vTrim := strings.TrimPrefix(strings.TrimSuffix(v, "]"), "[")
+			if addr, err := netip.ParseAddr(vTrim); err == nil {
+				addr = addr.Unmap()
+				if !isTrusted(addr) {
+					return addr, true
+				}
+			}
+		}
+	}
+	return netip.Addr{}, false
+}
+
 func (a *Auth) isSecure(r *http.Request) bool {
 	if r.TLS != nil {
 		return true
 	}
-	return a.isTrustedProxy(r.RemoteAddr) && strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+	if !a.isTrustedProxy(r.RemoteAddr) {
+		return false
+	}
+	if strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+		return true
+	}
+	for _, param := range strings.Split(r.Header.Get("Forwarded"), ";") {
+		k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+		if ok && strings.EqualFold(k, "proto") && strings.EqualFold(strings.Trim(v, `"`), "https") {
+			return true
+		}
+	}
+	return false
 }
 
 func (a *Auth) setCookie(w http.ResponseWriter, r *http.Request, val string, exp time.Time, maxAge int) {
@@ -387,6 +433,10 @@ func (a *Auth) fail(ip string) {
 		}
 	}
 	a.fails[ip] = append(a.fails[ip], now)
+}
+
+func (a *Auth) SessionLabel(r *http.Request) string {
+	return summarizeSessionLabel(r.UserAgent(), a.clientIP(r))
 }
 
 func summarizeSessionLabel(ua, ip string) string {
