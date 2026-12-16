@@ -359,7 +359,7 @@
   <div class="item-top">
     <div class="head">
       <span class="badge {{.Type}}">{{.Type}}</span>
-      {{if .Pinned}}<span class="pin-badge" title="Pinned">★ Pinned</span>{{end}}
+      {{if .Pinned}}<span class="pin-ico" title="Pinned" aria-label="Pinned"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>{{end}}
       {{if .BurnAfterRead}}<span class="ttl-badge urgent" title="Deleted immediately after first reveal, copy, or download">🔥 Burn on read</span>{{end}}
       {{if not .ExpiresAt.IsZero}}<span class="ttl-badge{{if ttlUrgent .ExpiresAt}} urgent{{end}}" title="Expires {{stamp .ExpiresAt}}">⏳ {{ttlLeft .ExpiresAt}}</span>{{end}}
       <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>

@@ -469,7 +469,7 @@ func TestPinItem(t *testing.T) {
 		t.Fatal("pin", w.Code)
 	}
 	feed = do(srv, c, "GET", "/", nil, "").Body.String()
-	if !(strings.Index(feed, "FIRST-ITEM") < strings.Index(feed, "SECOND-ITEM")) || !strings.Contains(feed, "★ Pinned") {
+	if !(strings.Index(feed, "FIRST-ITEM") < strings.Index(feed, "SECOND-ITEM")) || !strings.Contains(feed, `class="pin-ico"`) {
 		t.Fatal("expected pinned item first")
 	}
 
