@@ -243,7 +243,7 @@
       li.textContent = `📁 ${sel.folder}/ — ${n} file${n > 1 ? "s" : ""}, ${fmtSize(total)} (uploaded as ${sel.folder}.zip)`;
       ul.append(li);
     } else if (n) {
-      sel.entries.slice(0, 6).forEach((en) => {
+      sel.entries.slice(0, 6).forEach((en, idx) => {
         const li = document.createElement("li");
         li.className = "sel-item";
         if (en.thumbURL) {
@@ -268,7 +268,17 @@
         meta.className = "muted hint";
         meta.textContent = fmtSize(en.file.size);
         info.append(nameIn, meta);
-        li.append(info);
+        const rmBtn = document.createElement("button");
+        rmBtn.type = "button";
+        rmBtn.className = "sel-rm";
+        rmBtn.textContent = "✕";
+        rmBtn.title = rmBtn.ariaLabel = "Remove file";
+        rmBtn.addEventListener("click", () => {
+          if (en.thumbURL) URL.revokeObjectURL(en.thumbURL);
+          sel.entries.splice(idx, 1);
+          renderSel();
+        });
+        li.append(info, rmBtn);
         ul.append(li);
       });
       if (n > 6) {
@@ -281,12 +291,12 @@
 
     $("#clear").hidden = !n;
     $("#drop").classList.toggle("has", !!n);
+    $("#pickFiles").textContent = !sel.folder && n > 0 ? "Add files" : "Choose files";
+    const wasBundleOptVisible = !$("#bundleOpt").hidden;
     const showBundle = !sel.folder && n > 1;
     $("#bundleOpt").hidden = !showBundle;
-    if (!showBundle) {
-      $("#bundle").checked = false;
-      $("#bundleName").value = "";
-      $("#bundleName").hidden = true;
+    if (showBundle && !wasBundleOptVisible) {
+      $("#bundle").checked = true;
     }
   }
 
@@ -300,9 +310,15 @@
     };
   }
 
-  function setFiles(list) {
-    revokeStagedThumbs();
-    sel = { folder: null, entries: [...list].map((f) => makeEntry(f, f.name)) };
+  function addFiles(list) {
+    const incoming = [...list].map((f) => makeEntry(f, f.name));
+    if (!incoming.length) return;
+    if (sel.folder) {
+      revokeStagedThumbs();
+      sel = { folder: null, entries: incoming };
+    } else {
+      sel.entries.push(...incoming);
+    }
     renderSel();
   }
 
@@ -318,11 +334,6 @@
     openMobileComposer();
   }
 
-  $("#bundle").onchange = (e) => {
-    $("#bundleName").hidden = !e.target.checked;
-    if (e.target.checked) $("#bundleName").focus();
-  };
-
   $("#pickFiles").onclick = () => $("#fileInput").click();
   $("#pickFolder").onclick = () => $("#dirInput").click();
   $("#clear").onclick = () => {
@@ -332,7 +343,10 @@
     $("#dirInput").value = "";
     renderSel();
   };
-  $("#fileInput").onchange = (e) => setFiles(e.target.files);
+  $("#fileInput").onchange = (e) => {
+    addFiles(e.target.files);
+    e.target.value = "";
+  };
   $("#dirInput").onchange = (e) => {
     const fs = [...e.target.files];
     if (!fs.length) return;
@@ -377,9 +391,9 @@
     } else if (entries.length) {
       const out = [];
       for (const it of entries) await walkEntry(it, "", out);
-      setFiles(out.map((o) => o.file));
+      addFiles(out.map((o) => o.file));
     } else if (dt.files && dt.files.length) {
-      setFiles(dt.files);
+      addFiles(dt.files);
     }
   }
 
@@ -448,8 +462,8 @@
     e.preventDefault();
     const renamed = files.map((f) => new File([f], makePasteFilename(f), { type: f.type }));
     switchComposerType("file");
-    setFiles(renamed);
-    notify("Pasted image staged — press Save to encrypt");
+    addFiles(renamed);
+    notify(sel.entries.length > 1 ? `Staged ${sel.entries.length} files for bundle card` : "Pasted image staged — press Save to encrypt");
   });
 
   // ---- Composer Mode Sync ----
@@ -550,27 +564,36 @@
         return;
       }
       const totalBytes = sel.entries.reduce((s, en) => s + en.file.size, 0);
-      if (sel.folder || (sel.entries.length > 1 && $("#bundle").checked)) {
+      if (sel.folder) {
         if (totalBytes > maxBytes) {
-          msg.textContent = `Selection (${fmtSize(totalBytes)}) exceeds the ${maxMB} MB upload limit.`;
+          msg.textContent = `Folder (${fmtSize(totalBytes)}) exceeds the ${maxMB} MB upload limit.`;
           msg.hidden = false;
-          return;
-        }
-        const name = sel.folder || $("#bundleName").value.trim().replace(/\.zip$/i, "");
-        if (!name) {
-          msg.textContent = "Enter a bundle name.";
-          msg.hidden = false;
-          $("#bundleName").focus();
           return;
         }
         const fd = new FormData();
         fd.set("type", "folder");
         fd.set("title", title);
-        fd.set("name", name);
+        fd.set("name", sel.folder);
         appendMeta(fd);
         for (const en of sel.entries) {
           const fname = en.customName || en.file.name;
-          fd.append("paths", sel.folder ? en.path : fname);
+          fd.append("paths", en.path);
+          fd.append("files", en.file, fname);
+        }
+        jobs.push(fd);
+      } else if (sel.entries.length > 1 && $("#bundle").checked) {
+        if (totalBytes > maxBytes) {
+          msg.textContent = `Bundle (${fmtSize(totalBytes)}) exceeds the ${maxMB} MB upload limit.`;
+          msg.hidden = false;
+          return;
+        }
+        const fd = new FormData();
+        fd.set("type", "bundle");
+        fd.set("title", title);
+        appendMeta(fd);
+        for (const en of sel.entries) {
+          const fname = en.customName || en.file.name;
+          fd.append("names", fname);
           fd.append("files", en.file, fname);
         }
         jobs.push(fd);
@@ -865,7 +888,7 @@
     const q = $("#q").value.trim();
     if (!q || q.length < 2) return;
     const qLower = q.toLowerCase();
-    const targets = $$("#feed .title, #feed pre.code:not(.secret-val), #feed .note.md");
+    const targets = $$("#feed .title, #feed .bundle-fname, #feed pre.code:not(.secret-val), #feed .note.md");
     for (const root of targets) {
       const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
       const nodes = [];
@@ -1015,7 +1038,7 @@
       const frame = $("#qrFrame");
       frame.classList.add("empty");
       frame.textContent =
-        card.dataset.type === "file"
+        card.dataset.type === "file" || card.dataset.type === "bundle"
           ? "Files transfer via a scoped Share Link QR."
           : card.dataset.burn === "1"
           ? "Burn-on-read items transfer via a one-time Share Link QR."
@@ -1106,7 +1129,7 @@
 
   // 4) Vault Status, Sessions, Shares & Backup Modal
   const vaultModal = $("#vaultModal");
-  async function loadVaultStatus(mintedToken = "") {
+  async function loadVaultStatus() {
     const box = $("#vaultContent");
     const r = await fetch("/vault/status", { headers: XHR });
     if (r.status === 401) {
@@ -1119,7 +1142,6 @@
     }
     const data = await r.json();
     const st = data.stats;
-    const tokens = data.tokens || [];
     box.textContent = "";
 
     // Storage & Item Stats
@@ -1139,14 +1161,10 @@
       d.append(l, v, s);
       grid.append(d);
     };
-    const tokenSub = tokens.length
-      ? `${tokens.length} CLI key${tokens.length > 1 ? "s" : ""} active`
-      : data.has_env_token
-      ? "Env CLI token active"
-      : "No CLI keys active";
+    const activeSub = `${st.active_sessions} session${st.active_sessions === 1 ? "" : "s"} · ${st.active_shares} share${st.active_shares === 1 ? "" : "s"}`;
     addStat("Vault Items", String(st.all), `${st.snippets} snip · ${st.notes} note · ${st.files} file · ${st.secrets} sec`);
     addStat("Encrypted Storage", fmtSize(st.db_bytes + st.blob_bytes), `DB ${fmtSize(st.db_bytes)} · ${st.blob_count} blobs`);
-    addStat("Upload Limit", `${data.max_upload_mb} MB`, tokenSub);
+    addStat("Upload Limit", `${data.max_upload_mb} MB`, activeSub);
     box.append(grid);
 
     // Backup Section
@@ -1273,135 +1291,6 @@
       shSec.append(shList);
     }
     box.append(shSec);
-
-    // CLI API Keys Section (UI-generated & revocable)
-    const tkSec = document.createElement("div");
-    tkSec.className = "vault-sec";
-    const tkH3 = document.createElement("h3");
-    tkH3.textContent = `CLI API Keys (${tokens.length})`;
-    tkSec.append(tkH3);
-
-    const tkForm = document.createElement("form");
-    tkForm.className = "token-form";
-    const tkNameIn = document.createElement("input");
-    tkNameIn.type = "text";
-    tkNameIn.maxLength = 60;
-    tkNameIn.placeholder = "Key label (e.g. Laptop, Production VPS)";
-    tkNameIn.ariaLabel = "API key label";
-    const tkGenBtn = document.createElement("button");
-    tkGenBtn.type = "submit";
-    tkGenBtn.className = "btn sm primary";
-    tkGenBtn.textContent = "Generate Key";
-    tkForm.append(tkNameIn, tkGenBtn);
-    tkForm.onsubmit = async (ev) => {
-      ev.preventDefault();
-      tkGenBtn.disabled = true;
-      const body = new URLSearchParams({ name: tkNameIn.value.trim() || "CLI Key" });
-      const rr = await fetch("/vault/tokens", { method: "POST", headers: XHR, body });
-      tkGenBtn.disabled = false;
-      if (rr.status === 401) {
-        location.href = "/login";
-        return;
-      }
-      if (!rr.ok) {
-        notify((await rr.text()).trim() || "Failed to generate key");
-        return;
-      }
-      const res = await rr.json();
-      await copyText(res.token);
-      notify("API key generated & copied to clipboard");
-      loadVaultStatus(res.token);
-    };
-    tkSec.append(tkForm);
-
-    if (mintedToken) {
-      const once = document.createElement("div");
-      once.className = "token-once";
-      const warn = document.createElement("strong");
-      warn.textContent = "Copy this API key now — it is hashed at rest and won't be shown again:";
-      const row = document.createElement("div");
-      row.className = "share-url-row";
-      const inp = document.createElement("input");
-      inp.type = "text";
-      inp.readOnly = true;
-      inp.value = mintedToken;
-      inp.ariaLabel = "Generated API Key";
-      const cp = document.createElement("button");
-      cp.type = "button";
-      cp.className = "btn sm primary";
-      cp.textContent = "Copy";
-      cp.onclick = async () => {
-        await copyText(mintedToken);
-        notify("Copied API key");
-      };
-      row.append(inp, cp);
-      once.append(warn, row);
-      tkSec.append(once);
-    }
-
-    if (!tokens.length) {
-      const empty = document.createElement("p");
-      empty.className = "muted hint";
-      empty.textContent = data.has_env_token
-        ? "No UI keys yet (an environment STASH_API_TOKEN is also configured)."
-        : "No CLI API keys yet. Generate one above to push from curl or stash -push.";
-      tkSec.append(empty);
-    } else {
-      const tkList = document.createElement("ul");
-      tkList.className = "vault-list";
-      for (const tk of tokens) {
-        const li = document.createElement("li");
-        li.className = "vault-row";
-        const left = document.createElement("div");
-        const titleLine = document.createElement("div");
-        const name = document.createElement("strong");
-        name.textContent = tk.name;
-        const pref = document.createElement("span");
-        pref.className = "token-prefix";
-        pref.textContent = tk.prefix;
-        titleLine.append(name, pref);
-        const sub = document.createElement("p");
-        sub.className = "muted hint";
-        const createdStr = new Date(tk.created_at * 1000).toLocaleDateString();
-        const usedStr = tk.last_used_at > 0 ? `Last used ${new Date(tk.last_used_at * 1000).toLocaleString()}` : "Never used";
-        sub.textContent = `Created ${createdStr} · ${usedStr}`;
-        left.append(titleLine, sub);
-        const rev = document.createElement("button");
-        rev.type = "button";
-        rev.className = "btn sm ghost danger";
-        rev.textContent = "Revoke";
-        rev.onclick = async () => {
-          const rr = await fetch(`/vault/tokens/${tk.id}/revoke`, { method: "POST", headers: XHR });
-          if (rr.ok) {
-            notify("API key revoked");
-            loadVaultStatus();
-          }
-        };
-        li.append(left, rev);
-        tkList.append(li);
-      }
-      tkSec.append(tkList);
-    }
-    box.append(tkSec);
-
-    // Headless CLI Quick Reference
-    const cliSec = document.createElement("div");
-    cliSec.className = "vault-sec";
-    const cliH3 = document.createElement("h3");
-    cliH3.textContent = "Headless CLI Push (curl / stash -push)";
-    const cliPre = document.createElement("pre");
-    cliPre.className = "code";
-    cliPre.textContent =
-      `# Export a generated CLI API key and push from any terminal:\n` +
-      `export STASH_API_TOKEN="stsh_..."\n` +
-      `cat ~/.kube/config | curl -sS -H "Authorization: Bearer $STASH_API_TOKEN" \\\n` +
-      `  -F type=secret -F title="kubeconfig" -F tags="k8s,ops" -F ttl=24h \\\n` +
-      `  -F "body=<-" ${data.base_url}/items\n\n` +
-      `# Or with the stash binary:\n` +
-      `stash -push -url ${data.base_url} -tags "ops" ./archive.tar.gz`;
-    cliSec.append(cliH3, cliPre);
-    enhanceCodeFences(cliSec);
-    box.append(cliSec);
   }
 
   if ($("#openVault")) {
@@ -1430,10 +1319,10 @@
     }
 
     // Lightbox trigger
-    const lbLink = e.target.closest(".thumb a[data-lightbox]");
+    const lbLink = e.target.closest("a[data-lightbox]");
     if (lbLink && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
       e.preventDefault();
-      const allLinks = $$("#feed .thumb a[data-lightbox]");
+      const allLinks = $$("#feed a[data-lightbox]");
       lbItems = allLinks.map((a) => ({
         href: a.getAttribute("href"),
         title: a.dataset.title || "Image",
@@ -1587,8 +1476,9 @@
     if (edit) {
       const card = edit.closest(".item");
       if (card.querySelector(".edit-form")) return;
+      const hasBody = edit.dataset.type !== "file" && edit.dataset.type !== "bundle";
       let initialBody = "";
-      if (edit.dataset.type !== "file") {
+      if (hasBody) {
         const raw = await fetchRaw(card, false);
         if (raw === null) return;
         initialBody = raw;
@@ -1609,7 +1499,7 @@
       form.append(tIn);
 
       let bIn = null;
-      if (edit.dataset.type !== "file") {
+      if (hasBody) {
         bIn = document.createElement("textarea");
         bIn.name = "body";
         bIn.rows = 6;
@@ -1797,11 +1687,26 @@
         return;
       }
 
+      if (det.matches("details.media-prev")) {
+        const box = det.querySelector(".media-box");
+        const el = document.createElement(det.dataset.media === "audio" ? "audio" : "video");
+        el.controls = true;
+        el.preload = "metadata";
+        if (det.dataset.media !== "audio") el.playsInline = true;
+        el.src = det.dataset.src;
+        box.textContent = "";
+        box.append(el);
+        det.dataset.loaded = "1";
+        return;
+      }
+
       if (det.matches("details.zip-prev")) {
         const box = det.querySelector(".zip-box");
         const itemId = det.dataset.id;
+        const zipSrc = det.dataset.src || `/items/${itemId}/zip`;
+        const entryBase = det.dataset.entryBase || `/items/${itemId}/zip/entry`;
         try {
-          const r = await fetch(`/items/${itemId}/zip`, { headers: XHR });
+          const r = await fetch(zipSrc, { headers: XHR });
           if (r.status === 401) {
             location.href = "/login";
             return;
@@ -1831,7 +1736,7 @@
                 sz.textContent = fmtSize(en.size);
                 const dl = document.createElement("a");
                 dl.className = "zip-dl";
-                dl.href = `/items/${itemId}/zip/entry?name=${encodeURIComponent(en.name)}`;
+                dl.href = `${entryBase}?name=${encodeURIComponent(en.name)}`;
                 dl.textContent = "Download";
                 meta.append(sz, dl);
               }

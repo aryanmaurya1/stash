@@ -98,8 +98,7 @@
           </div>
           <ul id="sel" class="sel muted"></ul>
           <div id="bundleOpt" class="bundle-opt" hidden>
-            <label class="bundle-chk"><input type="checkbox" id="bundle"> Create bundle (.zip)</label>
-            <input type="text" id="bundleName" placeholder="Bundle name (e.g. docs)" maxlength="120" aria-label="Bundle name" hidden>
+            <label class="bundle-chk"><input type="checkbox" id="bundle" checked> Group files in a single bundle card</label>
           </div>
           <button class="btn ghost sm" type="button" id="clear" hidden>Clear selection</button>
           <input type="file" id="fileInput" multiple hidden>
@@ -355,14 +354,15 @@
 
 {{define "feed"}}
 {{range .Items}}
-<article class="card item{{if .Pinned}} pinned{{end}}{{if .BurnAfterRead}} burn{{end}}" data-id="{{.ID}}" data-type="{{.Type}}" data-burn="{{if .BurnAfterRead}}1{{else}}0{{end}}" data-tags="{{joinTags .Tags}}" data-qr-fits="{{if and (ne .Type "file") (not .BurnAfterRead) (qrFits .Body)}}1{{else}}0{{end}}">
+<article class="card item{{if .Pinned}} pinned{{end}}{{if .BurnAfterRead}} burn{{end}}" data-id="{{.ID}}" data-type="{{.Type}}" data-burn="{{if .BurnAfterRead}}1{{else}}0{{end}}" data-tags="{{joinTags .Tags}}" data-qr-fits="{{if and (ne .Type "file") (ne .Type "bundle") (not .BurnAfterRead) (qrFits .Body)}}1{{else}}0{{end}}">
   <div class="item-top">
     <div class="head">
       <span class="badge {{.Type}}">{{.Type}}</span>
+      {{if eq .Type "bundle"}}<span class="ttl-badge bundle-count">{{len .Files}} files · {{size .Size}}</span>{{end}}
       {{if .Pinned}}<span class="pin-ico" title="Pinned" aria-label="Pinned"><svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg></span>{{end}}
       {{if .BurnAfterRead}}<span class="ttl-badge urgent" title="Deleted immediately after first reveal, copy, or download">🔥 Burn on read</span>{{end}}
       {{if not .ExpiresAt.IsZero}}<span class="ttl-badge{{if ttlUrgent .ExpiresAt}} urgent{{end}}" title="Expires {{stamp .ExpiresAt}}">⏳ {{ttlLeft .ExpiresAt}}</span>{{end}}
-      <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>
+      <strong class="title">{{if eq .Type "file"}}{{if .Title}}{{.Title}} · {{end}}{{.Filename}}{{else if eq .Type "bundle"}}{{if .Title}}{{.Title}}{{else}}{{.Filename}}{{end}}{{else}}{{if .Title}}{{.Title}}{{else}}Untitled{{end}}{{end}}</strong>
     </div>
     <span class="meta muted" title="Created {{stamp .CreatedAt}}{{if .UpdatedAt.After .CreatedAt}} · Edited {{stamp .UpdatedAt}}{{end}}">{{ago .CreatedAt}}{{if .UpdatedAt.After .CreatedAt}} · edited{{end}}</span>
   </div>
@@ -376,9 +376,9 @@
   <div class="item-body">
     {{if .BurnAfterRead}}
       <div class="burn-notice">
-        <span>🔥 <strong>Burn-after-reading</strong> — {{if eq .Type "file"}}downloading{{else}}revealing or copying{{end}} permanently deletes this item and its encrypted payload.</span>
+        <span>🔥 <strong>Burn-after-reading</strong> — {{if or (eq .Type "file") (eq .Type "bundle")}}downloading{{else}}revealing or copying{{end}} permanently deletes this item and its encrypted payload.</span>
       </div>
-      {{if ne .Type "file"}}<pre class="code secret-val" data-masked="1" hidden>••••••••••••••••</pre>{{end}}
+      {{if and (ne .Type "file") (ne .Type "bundle")}}<pre class="code secret-val" data-masked="1" hidden>••••••••••••••••</pre>{{end}}
     {{else}}
       {{if eq .Type "snippet"}}<div class="collapsible"><pre class="code">{{.Body}}</pre></div>{{end}}
       {{if eq .Type "note"}}<div class="collapsible"><div class="note md">{{md .Body}}</div></div>{{end}}
@@ -397,6 +397,44 @@
         {{if eq $kind "text"}}<details class="text-prev" data-src="/items/{{.ID}}/preview"><summary>Preview text</summary><pre class="code">Loading…</pre></details>{{end}}
         {{if hasSuffix .Filename ".zip"}}<details class="zip-prev" data-id="{{.ID}}"><summary>Browse archive (.zip)</summary><div class="zip-box muted">Loading archive entries…</div></details>{{end}}
       {{end}}
+      {{if eq .Type "bundle"}}
+        {{$item := .}}
+        {{if hasImages .Files}}
+        <div class="bundle-gallery">
+          {{range .Files}}
+            {{if eq (mediaKind .Filename) "image"}}
+            <a class="bundle-thumb" href="/items/{{$item.ID}}/files/{{.ID}}/preview" data-lightbox="1" data-title="{{if $item.Title}}{{$item.Title}} · {{end}}{{.Filename}}" data-download="/items/{{$item.ID}}/files/{{.ID}}/download" data-size="{{size .Size}}" target="_blank" rel="noopener">
+              <img src="/items/{{$item.ID}}/files/{{.ID}}/thumb" alt="{{.Filename}}" loading="lazy" decoding="async">
+              <span class="bundle-thumb-cap">{{.Filename}}</span>
+            </a>
+            {{end}}
+          {{end}}
+        </div>
+        {{end}}
+        <ul class="bundle-list">
+          {{range .Files}}
+          {{$fkind := mediaKind .Filename}}
+          <li class="bundle-row">
+            <div class="bundle-row-main">
+              <span class="bundle-fname">{{.Filename}}</span>
+              <div class="bundle-row-acts">
+                <span class="bundle-fsize muted">{{size .Size}}</span>
+                {{if eq $fkind "text"}}<button class="btn ico xs copy" type="button" data-src="/items/{{$item.ID}}/files/{{.ID}}/preview" title="Copy text" aria-label="Copy {{.Filename}}"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>{{end}}
+                <a class="btn xs" href="/items/{{$item.ID}}/files/{{.ID}}/download" title="Download {{.Filename}} ({{size .Size}})" aria-label="Download {{.Filename}}">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+                  <span>Download</span>
+                </a>
+              </div>
+            </div>
+            {{if eq $fkind "video"}}<details class="media-prev" data-media="video" data-src="/items/{{$item.ID}}/files/{{.ID}}/preview"><summary>Play video</summary><div class="media-box"></div></details>{{end}}
+            {{if eq $fkind "audio"}}<details class="media-prev" data-media="audio" data-src="/items/{{$item.ID}}/files/{{.ID}}/preview"><summary>Play audio</summary><div class="media-box"></div></details>{{end}}
+            {{if eq $fkind "pdf"}}<details class="pdf-prev" data-src="/items/{{$item.ID}}/files/{{.ID}}/preview"><summary>Preview PDF ({{size .Size}})</summary><div class="pdf-box"></div></details>{{end}}
+            {{if eq $fkind "text"}}<details class="text-prev" data-src="/items/{{$item.ID}}/files/{{.ID}}/preview"><summary>Preview text</summary><pre class="code">Loading…</pre></details>{{end}}
+            {{if hasSuffix .Filename ".zip"}}<details class="zip-prev" data-src="/items/{{$item.ID}}/files/{{.ID}}/zip" data-entry-base="/items/{{$item.ID}}/files/{{.ID}}/zip/entry"><summary>Browse archive (.zip)</summary><div class="zip-box muted">Loading archive entries…</div></details>{{end}}
+          </li>
+          {{end}}
+        </ul>
+      {{end}}
     {{end}}
   </div>
 
@@ -407,6 +445,11 @@
         <span>{{if .BurnAfterRead}}Download &amp; Burn{{else}}Download{{end}} · {{size .Size}}</span>
       </a>
       {{if and (not .BurnAfterRead) (eq (mediaKind .Filename) "text")}}<button class="btn ico copy" type="button" data-src="/items/{{.ID}}/preview" title="Copy text" aria-label="Copy text"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>{{end}}
+    {{else if eq .Type "bundle"}}
+      <a class="btn sm"{{if .BurnAfterRead}} data-burn-dl="1"{{end}} href="/items/{{.ID}}/download" title="Download all {{len .Files}} files as .zip ({{size .Size}})" aria-label="Download all as zip">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span>{{if .BurnAfterRead}}Download All (.zip) &amp; Burn{{else}}Download all (.zip){{end}} · {{size .Size}}</span>
+      </a>
     {{else}}
       {{if or (eq .Type "secret") .BurnAfterRead}}<button class="btn ico reveal" type="button" title="{{if .BurnAfterRead}}Reveal &amp; Burn{{else}}Reveal{{end}}" aria-label="{{if .BurnAfterRead}}Reveal &amp; Burn{{else}}Reveal{{end}}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg></button>{{end}}
       <button class="btn ico copy" type="button" title="{{if .BurnAfterRead}}Copy &amp; Burn{{else}}Copy{{end}}" aria-label="{{if .BurnAfterRead}}Copy &amp; Burn{{else}}Copy{{end}}"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg></button>

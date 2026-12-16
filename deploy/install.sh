@@ -53,7 +53,7 @@ if command -v ufw >/dev/null; then sudo ufw allow 22/tcp; sudo ufw allow 80/tcp;
 
 if [ "$NEEDS_CONFIG" -eq 1 ] || sudo grep -qE '^STASH_(SECRET|PASSWORD)=<.*>$' /etc/stash.env; then
   echo ">>> /etc/stash.env has a generated STASH_SECRET, but STASH_PASSWORD is not configured yet."
-  echo ">>> Set STASH_PASSWORD_HASH (via: /usr/local/bin/stash -hash) or STASH_PASSWORD in /etc/stash.env, then run:"
+  echo ">>> Set STASH_PASSWORD (or STASH_PASSWORD_HASH) in /etc/stash.env, then run:"
   echo ">>>   sudo systemctl enable --now stash && sudo systemctl reload caddy"
   exit 0
 fi

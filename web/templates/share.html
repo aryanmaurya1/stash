@@ -38,12 +38,19 @@
           <span class="ttl-badge">⏳ {{ttlLeft .Share.ExpiresAt}}</span>
           {{if gt .Share.MaxViews 0}}<span class="ttl-badge">{{.Remaining}} view{{if ne .Remaining 1}}s{{end}} left</span>{{end}}
         </div>
-        <strong class="title">{{if eq .Item.Type "file"}}{{if .Item.Title}}{{.Item.Title}} · {{end}}{{.Item.Filename}} ({{size .Item.Size}}){{else}}{{if .Item.Title}}{{.Item.Title}}{{else}}Shared {{.Item.Type}}{{end}}{{end}}</strong>
-        <p class="muted">Click below to decrypt and {{if eq .Item.Type "file"}}download{{else}}reveal{{end}} this item.{{if or (eq .Remaining 1) .Item.BurnAfterRead}} This link can only be opened once.{{end}}</p>
+        <strong class="title">{{if eq .Item.Type "file"}}{{if .Item.Title}}{{.Item.Title}} · {{end}}{{.Item.Filename}} ({{size .Item.Size}}){{else if eq .Item.Type "bundle"}}{{if .Item.Title}}{{.Item.Title}} · {{end}}{{len .Item.Files}} files ({{size .Item.Size}}){{else}}{{if .Item.Title}}{{.Item.Title}}{{else}}Shared {{.Item.Type}}{{end}}{{end}}</strong>
+        {{if and (eq .Item.Type "bundle") (not .Item.BurnAfterRead)}}
+        <ul class="bundle-list">
+          {{range .Item.Files}}
+          <li class="bundle-row"><div class="bundle-row-main"><span class="bundle-fname">{{.Filename}}</span><span class="bundle-fsize muted">{{size .Size}}</span></div></li>
+          {{end}}
+        </ul>
+        {{end}}
+        <p class="muted">Click below to decrypt and {{if or (eq .Item.Type "file") (eq .Item.Type "bundle")}}download{{else}}reveal{{end}} this item.{{if or (eq .Remaining 1) .Item.BurnAfterRead}} This link can only be opened once.{{end}}</p>
       </div>
       <form method="post" action="/s/{{.Token}}">
         <button class="btn primary full" type="submit">
-          {{if eq .Item.Type "file"}}Decrypt &amp; Download ({{size .Item.Size}}){{else}}Decrypt &amp; Reveal{{end}}
+          {{if eq .Item.Type "file"}}Decrypt &amp; Download ({{size .Item.Size}}){{else if eq .Item.Type "bundle"}}Decrypt &amp; Download Bundle (.zip) · {{size .Item.Size}}{{else}}Decrypt &amp; Reveal{{end}}
         </button>
       </form>
     {{else}}

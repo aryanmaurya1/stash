@@ -1,4 +1,6 @@
-package main
+// Package media provides pure-Go image thumbnail generation and safe MIME/section
+// classification for file previews and feed filtering.
+package media
 
 import (
 	"bytes"
@@ -15,11 +17,10 @@ const (
 	thumbQuality = 55
 )
 
-// makeThumbnail decodes an image from r, downscales it to fit within thumbMaxDim
+// MakeThumbnail decodes an image from r, downscales it to fit within 480px
 // (preserving aspect ratio), and encodes a lightweight JPEG thumbnail.
-// Returns (jpegBytes, true, nil) on success, or (nil, false, nil) if the image
-// format is unsupported (e.g., webp/avif/ico) so callers can fall back to preview.
-func makeThumbnail(r io.Reader) ([]byte, bool, error) {
+// Returns (nil, false, nil) if the image format is unsupported so callers can fall back.
+func MakeThumbnail(r io.Reader) ([]byte, bool, error) {
 	src, _, err := image.Decode(r)
 	if err != nil {
 		if err == image.ErrFormat {

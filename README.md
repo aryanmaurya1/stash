@@ -12,9 +12,9 @@ Self-hosted, single-user encrypted vault for **snippets**, **Markdown notes**, *
 - **Lifecycle controls (TTL & Burn-after-reading):** Optional auto-expiration presets (`15m`, `1h`, `24h`, `7d`) with background and on-access purging of expired rows, encrypted blobs, and thumbnails, plus **Burn-on-first-read** self-destruct mode.
 - **Tags, sorting & interactive Markdown checklists:** Organize items with `#tags`, sort by newest/updated/oldest/size/title, preview GFM Markdown live while writing/editing, copy individual code blocks, and toggle `- [ ]` task checkboxes directly in rendered notes.
 - **Fast media, PDF, code & `.zip` archive previews:** Images render encrypted-at-rest JPEG thumbnails (`GET /items/{id}/thumb`) and open in an in-app `<dialog>` lightbox. Audio, video, inline PDFs, 50+ source/config formats (`Dockerfile`, `.go`, `.py`, `.ts`, `.sql`, `.yaml`, `.env`, etc.), and encrypted `.zip` archives (browsable file tree with single-entry downloads) preview directly in the feed.
-- **Files, folders & clipboard image paste:** Drag-and-drop files or folders anywhere on the page, or press `Ctrl+V` to paste screenshots with inline thumbnail preview and rename before saving.
+- **Files, folders, multi-file bundle cards & clipboard paste:** Drag-and-drop files or folders anywhere on the page, upload multiple files together into a single bundle card (with image gallery, per-file preview/download, and one-click `.zip` download), or press `Ctrl+V` to paste screenshots.
 - **QR code transfer & bot-safe share links:** Pure-Go SVG QR code modal for instant monitor-to-phone scanning, plus time-limited / single-use capability links (`/s/{token}`) protected against chat link-preview bots.
-- **Headless CLI push & PWA Web Share Target:** Push pipes or files from any terminal via `STASH_API_TOKEN` (`curl` or `stash -push`), or share text/links/photos straight from mobile apps via the PWA OS share sheet.
+- **PWA Web Share Target:** Share text, links, or photos/files straight from mobile apps via the PWA OS share sheet.
 - **Vault status, sessions & encrypted backup:** Inspect storage usage, view/revoke active device sessions and public share links, and download atomic encrypted `.zip` backups (`VACUUM INTO` snapshot + encrypted blobs).
 - **Authentication & security:**
   - Salted PBKDF2-SHA256 (`600,000` iterations) with constant-time verification.
@@ -26,12 +26,7 @@ Self-hosted, single-user encrypted vault for **snippets**, **Markdown notes**, *
 
 ## Quick Start
 
-Copy/edit [run.ps1](run.ps1) (Windows) or [run.sh](run.sh) (Linux/macOS), replace the `<...>` placeholders (placeholder values are rejected at startup), and run `go run .`.
-
-Generate a password hash safely via stdin (avoids shell history/process-list exposure):
-```bash
-echo "your-strong-password" | go run . -hash
-```
+Copy/edit [scripts/run.ps1](scripts/run.ps1) (Windows) or [scripts/run.sh](scripts/run.sh) (Linux/macOS), replace the `<...>` placeholders (placeholder values are rejected at startup), and run it (or run `go run .` directly).
 
 ### Environment Variables
 
@@ -39,38 +34,27 @@ echo "your-strong-password" | go run . -hash
 |---|---|---|---|
 | `STASH_SECRET` | yes | — | Master secret (`>=16` chars, e.g. `openssl rand -hex 32`) for encryption and session signing. Losing it makes stored data unrecoverable. |
 | `STASH_PASSWORD` | one of | — | Login password (placeholder `<...>` values are rejected). |
-| `STASH_PASSWORD_HASH` | one of | — | Pre-computed hash from `stash -hash`; used instead of `STASH_PASSWORD`. |
+| `STASH_PASSWORD_HASH` | one of | — | Pre-computed PBKDF2-SHA256 hash (`pbkdf2$...`); used instead of `STASH_PASSWORD`. |
 | `STASH_USER` | no | `admin` | Login username. |
 | `STASH_ADDR` | no | `127.0.0.1:8080` | Listen address (`0.0.0.0:8080` only on a trusted LAN). |
 | `STASH_DATA` | no | `data` | Directory for `stash.db` (`0600`) and encrypted `blobs/`. |
-| `STASH_MAX_UPLOAD_MB` | no | `100` | Maximum size (positive integer, MB) of an uploaded file or folder. |
-| `STASH_API_TOKEN` | no | — | Optional Bearer token (`>=16` chars) enabling headless `curl` and `stash -push` uploads. |
+| `STASH_MAX_UPLOAD_MB` | no | `100` | Maximum size (positive integer, MB) of an uploaded file, bundle, or folder. |
 | `STASH_TRUSTED_PROXY` | no | `127.0.0.1,::1` | Comma-separated trusted proxy IPs/CIDRs (or `none` to disable) for `X-Forwarded-For`, `Forwarded`, and `X-Forwarded-Proto`. |
-
-### Headless CLI Push
-
-Open **Vault → CLI API Keys** in the web UI to generate named `stsh_...` keys (hashed at rest with HMAC-SHA256 and revocable in one click; `STASH_API_TOKEN` in env is also supported):
-```bash
-export STASH_URL="https://stash.example.com"
-export STASH_API_TOKEN="stsh_your_generated_key"
-
-# Pipe command output
-kubectl get pods -A | stash -push -title "Cluster pods" -tags "k8s,ops" -ttl 24h
-
-# Upload a file (or use curl directly)
-stash -push -tags "backup" -burn ./keys.tar.gz
-```
 
 ## Layout
 ```
-main.go        HTTP server, routes, handlers, security headers, CLI -hash & -push
-auth.go        login, revocable sessions, Bearer API token, rate limiting, CSRF
-store.go       SQLite, TTL/burn, tags/sort, zip browser, shares, encrypted backup
-crypto.go      HKDF-SHA256, AES-256-GCM (AAD + 64 KiB seekable/ReadAt streams), PBKDF2
-qr.go          pure-Go ISO/IEC 18004 SVG QR code encoder
-thumb.go       pure-Go bilinear image thumbnailer
-web/           embedded HTML templates, CSS, JS, SVG/PNG icons & PWA manifest
-deploy/        systemd unit, Caddyfile (HTTPS + HSTS), and VPS install script
+main.go                  minimal server entrypoint (loads config, wires packages, starts HTTP server)
+web/                     embedded HTML templates, CSS, JS, SVG/PNG icons & PWA manifest
+internal/
+  config/                environment variable loading & validation
+  crypto/                HKDF-SHA256, AES-256-GCM (AAD + 64 KiB seekable/ReadAt streams), PBKDF2
+  media/                 pure-Go bilinear JPEG thumbnailer, safe preview MIME & smart file sections
+  qr/                    pure-Go ISO/IEC 18004 SVG QR code encoder
+  auth/                  login, revocable sessions, trusted proxy IP/HTTPS, rate limiting, CSRF
+  store/                 SQLite models, items/bundles, encrypted blobs, sessions, shares, backup
+  server/                HTTP router, CSP/security middleware, template helpers, domain handlers
+scripts/                 local run and VPS deploy scripts (bash & PowerShell)
+deploy/                  systemd unit, Caddyfile (HTTPS + HSTS), and VPS install script
 ```
 
 ## Test
@@ -103,15 +87,18 @@ On the VPS (with your domain's DNS A record pointing to the VPS):
 cd ~/deploy && chmod +x install.sh
 ./install.sh stash.example.com
 ```
-On first run, `install.sh` generates a random `STASH_SECRET` in `/etc/stash.env` and pauses before starting the service so you can set `STASH_PASSWORD_HASH` (using `/usr/local/bin/stash -hash`) or `STASH_PASSWORD`:
+On first run, `install.sh` generates a random `STASH_SECRET` in `/etc/stash.env` and pauses before starting the service so you can set `STASH_PASSWORD` (or `STASH_PASSWORD_HASH`):
 ```bash
 sudo nano /etc/stash.env
 sudo systemctl enable --now stash
 sudo systemctl reload caddy
 ```
 
-To push subsequent updates from Windows PowerShell:
+To push subsequent updates from Linux/macOS or Windows PowerShell:
+```bash
+./scripts/deploy.sh your-vps-domain
+```
 ```powershell
-.\deploy.ps1 -HostName your-vps-domain
+.\scripts\deploy.ps1 -HostName your-vps-domain
 ```
 Back up `/var/lib/stash` and keep a secure copy of `STASH_SECRET` (stored data cannot be decrypted without it).

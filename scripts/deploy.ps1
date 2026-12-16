@@ -6,22 +6,30 @@ param(
 
 $ErrorActionPreference = "Stop"
 $Target = if ($HostName -match "@") { $HostName } else { "${User}@${HostName}" }
+$RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$DistDir = Join-Path $RepoRoot "dist"
+$BinPath = Join-Path $DistDir "stash-linux-amd64"
 
-New-Item -ItemType Directory -Force -Path ".\dist" | Out-Null
+New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
 Write-Host "Building linux/amd64 binary..." -ForegroundColor Cyan
 $env:CGO_ENABLED = "0"
 $env:GOOS = "linux"
 $env:GOARCH = "amd64"
-go build -trimpath -ldflags="-s -w" -o ".\dist\stash-linux-amd64" .
-if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+Push-Location $RepoRoot
+try {
+    go build -trimpath -ldflags="-s -w" -o $BinPath .
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
 
 Write-Host "Preparing private staging directory on $Target..." -ForegroundColor Cyan
 ssh $Target "mkdir -p ~/.cache/stash-deploy && chmod 700 ~/.cache/stash-deploy"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Uploading binary to $Target..." -ForegroundColor Cyan
-scp ".\dist\stash-linux-amd64" "${Target}:~/.cache/stash-deploy/stash"
+scp $BinPath "${Target}:~/.cache/stash-deploy/stash"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
 Write-Host "Installing binary and restarting stash on $Target..." -ForegroundColor Cyan

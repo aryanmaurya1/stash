@@ -1,4 +1,6 @@
-package main
+// Package qr implements a pure-Go ISO/IEC 18004 QR Code encoder (Byte mode, EC Level L,
+// Versions 1..20, up to 858 bytes) that renders self-contained vector SVGs with zero dependencies.
+package qr
 
 import (
 	"bytes"
@@ -7,12 +9,13 @@ import (
 	"math"
 )
 
-// Pure-Go ISO/IEC 18004 QR Code encoder (Byte mode, EC Level L, Versions 1..20, up to 858 bytes).
-// Renders self-contained vector SVG with zero external dependencies.
+// MaxBytes is the maximum payload size (Version 20-L, Byte mode) supported by RenderSVG.
+const MaxBytes = 858
 
-const MaxQRBytes = 858
+// ErrTooLong is returned when input exceeds MaxBytes.
+var ErrTooLong = errors.New("data exceeds QR capacity")
 
-type qrVerInfo struct {
+type verInfo struct {
 	ver        int
 	ecPerBlock int
 	g1Blocks   int
@@ -21,7 +24,7 @@ type qrVerInfo struct {
 	align      []int
 }
 
-var qrVersionsL = []qrVerInfo{
+var versionsL = []verInfo{
 	{}, // 0 unused
 	{1, 7, 1, 19, 0, nil},
 	{2, 10, 1, 34, 0, []int{6, 18}},
@@ -45,38 +48,36 @@ var qrVersionsL = []qrVerInfo{
 	{20, 28, 3, 107, 5, []int{6, 34, 62, 90}},
 }
 
-func (v qrVerInfo) totalData() int {
+func (v verInfo) totalData() int {
 	return v.g1Blocks*v.g1Data + v.g2Blocks*(v.g1Data+1)
 }
 
-func (v qrVerInfo) countBits() int {
+func (v verInfo) countBits() int {
 	if v.ver <= 9 {
 		return 8
 	}
 	return 16
 }
 
-func (v qrVerInfo) maxBytes() int {
+func (v verInfo) maxBytes() int {
 	overheadBits := 4 + v.countBits()
 	return (v.totalData()*8 - overheadBits) / 8
 }
 
-var ErrQRTooLong = errors.New("data exceeds QR capacity")
-
-// encodeQRMatrix encodes payload into an N x N boolean grid (true = dark module).
-func encodeQRMatrix(data []byte) ([][]bool, error) {
-	var vi qrVerInfo
-	for i := 1; i < len(qrVersionsL); i++ {
-		if len(data) <= qrVersionsL[i].maxBytes() {
-			vi = qrVersionsL[i]
+// encodeMatrix encodes payload into an N x N boolean grid (true = dark module).
+func encodeMatrix(data []byte) ([][]bool, error) {
+	var vi verInfo
+	for i := 1; i < len(versionsL); i++ {
+		if len(data) <= versionsL[i].maxBytes() {
+			vi = versionsL[i]
 			break
 		}
 	}
 	if vi.ver == 0 {
-		return nil, ErrQRTooLong
+		return nil, ErrTooLong
 	}
 
-	codewords := qrBuildCodewords(data, vi)
+	codewords := buildCodewords(data, vi)
 	size := 17 + 4*vi.ver
 	base := make([][]bool, size)
 	isFunc := make([][]bool, size)
@@ -85,10 +86,9 @@ func encodeQRMatrix(data []byte) ([][]bool, error) {
 		isFunc[y] = make([]bool, size)
 	}
 
-	qrDrawFunctionPatterns(base, isFunc, vi)
-	qrDrawCodewords(base, isFunc, codewords)
+	drawFunctionPatterns(base, isFunc, vi)
+	drawCodewords(base, isFunc, codewords)
 
-	bestMask := 0
 	bestPenalty := math.MaxInt
 	var bestGrid [][]bool
 	for mask := 0; mask < 8; mask++ {
@@ -97,25 +97,23 @@ func encodeQRMatrix(data []byte) ([][]bool, error) {
 			cand[y] = make([]bool, size)
 			copy(cand[y], base[y])
 			for x := 0; x < size; x++ {
-				if !isFunc[y][x] && qrMaskBit(mask, x, y) {
+				if !isFunc[y][x] && maskBit(mask, x, y) {
 					cand[y][x] = !cand[y][x]
 				}
 			}
 		}
-		qrDrawFormatBits(cand, mask)
-		if p := qrPenalty(cand); p < bestPenalty {
+		drawFormatBits(cand, mask)
+		if p := penalty(cand); p < bestPenalty {
 			bestPenalty = p
-			bestMask = mask
 			bestGrid = cand
 		}
 	}
-	_ = bestMask
 	return bestGrid, nil
 }
 
-// RenderQRSVG generates a compact, crisp SVG QR code with a 4-module quiet zone.
-func RenderQRSVG(data []byte) ([]byte, error) {
-	grid, err := encodeQRMatrix(data)
+// RenderSVG generates a compact, crisp SVG QR code with a 4-module quiet zone.
+func RenderSVG(data []byte) ([]byte, error) {
+	grid, err := encodeMatrix(data)
 	if err != nil {
 		return nil, err
 	}
@@ -155,7 +153,7 @@ func (b *bitBuf) appendBits(val uint32, n int) {
 	}
 }
 
-func qrBuildCodewords(data []byte, vi qrVerInfo) []byte {
+func buildCodewords(data []byte, vi verInfo) []byte {
 	totalData := vi.totalData()
 	capBits := totalData * 8
 	var bb bitBuf
@@ -230,7 +228,6 @@ func gfMul(x, y byte) byte {
 }
 
 func rsGeneratorPoly(degree int) []byte {
-	// Coefficients after leading 1: x^degree + res[0]*x^(degree-1) + ... + res[degree-1]
 	res := make([]byte, degree)
 	res[degree-1] = 1
 	root := byte(1)
@@ -259,7 +256,7 @@ func rsRemainder(data, gen []byte) []byte {
 	return rem
 }
 
-func qrSetFunc(grid, isFunc [][]bool, x, y int, dark bool) {
+func setFunc(grid, isFunc [][]bool, x, y int, dark bool) {
 	n := len(grid)
 	if x >= 0 && x < n && y >= 0 && y < n {
 		grid[y][x] = dark
@@ -267,32 +264,32 @@ func qrSetFunc(grid, isFunc [][]bool, x, y int, dark bool) {
 	}
 }
 
-func qrDrawFinder(grid, isFunc [][]bool, cx, cy int) {
+func drawFinder(grid, isFunc [][]bool, cx, cy int) {
 	for dy := -4; dy <= 4; dy++ {
 		for dx := -4; dx <= 4; dx++ {
 			dist := max(absInt(dx), absInt(dy))
-			qrSetFunc(grid, isFunc, cx+dx, cy+dy, dist != 2 && dist != 4)
+			setFunc(grid, isFunc, cx+dx, cy+dy, dist != 2 && dist != 4)
 		}
 	}
 }
 
-func qrDrawAlignment(grid, isFunc [][]bool, cx, cy int) {
+func drawAlignment(grid, isFunc [][]bool, cx, cy int) {
 	for dy := -2; dy <= 2; dy++ {
 		for dx := -2; dx <= 2; dx++ {
-			qrSetFunc(grid, isFunc, cx+dx, cy+dy, max(absInt(dx), absInt(dy)) != 1)
+			setFunc(grid, isFunc, cx+dx, cy+dy, max(absInt(dx), absInt(dy)) != 1)
 		}
 	}
 }
 
-func qrDrawFunctionPatterns(grid, isFunc [][]bool, vi qrVerInfo) {
+func drawFunctionPatterns(grid, isFunc [][]bool, vi verInfo) {
 	n := len(grid)
 	for i := 0; i < n; i++ {
-		qrSetFunc(grid, isFunc, 6, i, i%2 == 0)
-		qrSetFunc(grid, isFunc, i, 6, i%2 == 0)
+		setFunc(grid, isFunc, 6, i, i%2 == 0)
+		setFunc(grid, isFunc, i, 6, i%2 == 0)
 	}
-	qrDrawFinder(grid, isFunc, 3, 3)
-	qrDrawFinder(grid, isFunc, n-4, 3)
-	qrDrawFinder(grid, isFunc, 3, n-4)
+	drawFinder(grid, isFunc, 3, 3)
+	drawFinder(grid, isFunc, n-4, 3)
+	drawFinder(grid, isFunc, 3, n-4)
 
 	k := len(vi.align)
 	for i := 0; i < k; i++ {
@@ -300,22 +297,21 @@ func qrDrawFunctionPatterns(grid, isFunc [][]bool, vi qrVerInfo) {
 			if (i == 0 && j == 0) || (i == 0 && j == k-1) || (i == k-1 && j == 0) {
 				continue
 			}
-			qrDrawAlignment(grid, isFunc, vi.align[j], vi.align[i])
+			drawAlignment(grid, isFunc, vi.align[j], vi.align[i])
 		}
 	}
 
-	// Reserve format info cells (and dark module)
 	for i := 0; i <= 8; i++ {
 		if i != 6 {
-			qrSetFunc(grid, isFunc, 8, i, false)
-			qrSetFunc(grid, isFunc, i, 8, false)
+			setFunc(grid, isFunc, 8, i, false)
+			setFunc(grid, isFunc, i, 8, false)
 		}
 	}
 	for i := 0; i < 8; i++ {
-		qrSetFunc(grid, isFunc, n-1-i, 8, false)
-		qrSetFunc(grid, isFunc, 8, n-1-i, false)
+		setFunc(grid, isFunc, n-1-i, 8, false)
+		setFunc(grid, isFunc, 8, n-1-i, false)
 	}
-	qrSetFunc(grid, isFunc, 8, n-8, true) // fixed dark module
+	setFunc(grid, isFunc, 8, n-8, true)
 
 	if vi.ver >= 7 {
 		rem := vi.ver
@@ -327,15 +323,14 @@ func qrDrawFunctionPatterns(grid, isFunc [][]bool, vi qrVerInfo) {
 			dark := ((bits >> i) & 1) != 0
 			a := n - 11 + i%3
 			b := i / 3
-			qrSetFunc(grid, isFunc, a, b, dark)
-			qrSetFunc(grid, isFunc, b, a, dark)
+			setFunc(grid, isFunc, a, b, dark)
+			setFunc(grid, isFunc, b, a, dark)
 		}
 	}
 }
 
-func qrDrawFormatBits(grid [][]bool, mask int) {
-	// EC Level L = 01
-	data := (0b01 << 3) | mask
+func drawFormatBits(grid [][]bool, mask int) {
+	data := (0b01 << 3) | mask // EC Level L = 01
 	rem := data
 	for i := 0; i < 10; i++ {
 		rem = (rem << 1) ^ ((rem >> 9) * 0x537)
@@ -362,7 +357,7 @@ func qrDrawFormatBits(grid [][]bool, mask int) {
 	grid[n-8][8] = true
 }
 
-func qrDrawCodewords(grid, isFunc [][]bool, data []byte) {
+func drawCodewords(grid, isFunc [][]bool, data []byte) {
 	n := len(grid)
 	bitIdx := 0
 	totalBits := len(data) * 8
@@ -392,7 +387,7 @@ func qrDrawCodewords(grid, isFunc [][]bool, data []byte) {
 	}
 }
 
-func qrMaskBit(mask, x, y int) bool {
+func maskBit(mask, x, y int) bool {
 	switch mask {
 	case 0:
 		return (x+y)%2 == 0
@@ -414,11 +409,10 @@ func qrMaskBit(mask, x, y int) bool {
 	return false
 }
 
-func qrPenalty(grid [][]bool) int {
+func penalty(grid [][]bool) int {
 	n := len(grid)
 	score := 0
 
-	// N1 & N3 on rows and columns
 	scoreLine := func(get func(i int) bool) {
 		runColor := get(0)
 		runLen := 1
@@ -436,7 +430,6 @@ func qrPenalty(grid [][]bool) int {
 				runLen = 1
 			}
 		}
-		// Finder-like 1:1:3:1:1 with 4 light modules on either side
 		for i := 0; i <= n-7; i++ {
 			if get(i) && !get(i+1) && get(i+2) && get(i+3) && get(i+4) && !get(i+5) && get(i+6) {
 				leftLight := i >= 4 && !get(i-1) && !get(i-2) && !get(i-3) && !get(i-4)
@@ -456,7 +449,6 @@ func qrPenalty(grid [][]bool) int {
 		scoreLine(func(y int) bool { return grid[y][col] })
 	}
 
-	// N2: 2x2 blocks
 	dark := 0
 	for y := 0; y < n; y++ {
 		for x := 0; x < n; x++ {
@@ -472,7 +464,6 @@ func qrPenalty(grid [][]bool) int {
 		}
 	}
 
-	// N4: dark ratio balance
 	total := n * n
 	k := (absInt(dark*20-total*10) + total - 1) / total
 	if k > 0 {
