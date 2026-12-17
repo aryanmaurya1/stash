@@ -1,10 +1,10 @@
 # Stash
 
 <p align="left">
-  <img src="web/static/icon.svg" alt="Stash Vault Icon" width="64" height="64">
+  <img src="web/public/icon.svg" alt="Stash Vault Icon" width="64" height="64">
 </p>
 
-Self-hosted, single-user encrypted vault for **snippets**, **Markdown notes**, **masked secrets**, and **files/folders** that you can reach from any device. Built with Go, `html/template`, and pure-Go SQLite — zero JS frameworks, zero external CDN assets, single static binary.
+Self-hosted, single-user encrypted vault for **snippets**, **Markdown notes**, **masked secrets**, and **files/folders** that you can reach from any device. Built with Go, pure-Go SQLite, and an embedded mobile-first Svelte 5 + Vite + TypeScript frontend — zero external CDN assets, single static binary.
 
 ## Features
 - **Encrypted at rest:** Text items and file blobs are encrypted with **AES-256-GCM** using HKDF-SHA256 derived keys and per-item/per-blob AAD. Files are stream-encrypted in 64 KiB chunks (`STSH1`), supporting HTTP `Range` seeking and random-offset `ReadAt` in constant memory.
@@ -44,7 +44,7 @@ Copy/edit [scripts/run.ps1](scripts/run.ps1) (Windows) or [scripts/run.sh](scrip
 ## Layout
 ```
 main.go                  minimal server entrypoint (loads config, wires packages, starts HTTP server)
-web/                     embedded HTML templates, CSS, JS, SVG/PNG icons & PWA manifest
+web/                     embedded Svelte 5 + Vite + TypeScript mobile-first frontend, icons & PWA manifest
 internal/
   config/                environment variable loading & validation
   crypto/                HKDF-SHA256, AES-256-GCM (AAD + 64 KiB seekable/ReadAt streams), PBKDF2
@@ -52,13 +52,15 @@ internal/
   qr/                    pure-Go ISO/IEC 18004 SVG QR code encoder
   auth/                  login, revocable sessions, trusted proxy IP/HTTPS, rate limiting, CSRF
   store/                 SQLite models, items/bundles, encrypted blobs, sessions, shares, backup
-  server/                HTTP router, CSP/security middleware, template helpers, domain handlers
+  server/                HTTP router, CSP/security middleware, JSON API & SPA handlers
 scripts/                 local run and VPS deploy scripts (bash & PowerShell)
 deploy/                  systemd unit, Caddyfile (HTTPS + HSTS), and VPS install script
 ```
 
-## Test
+## Build & Test
 ```bash
+npm --prefix web run check
+npm --prefix web run build
 go test -v ./...
 go vet ./...
 ```
@@ -77,6 +79,7 @@ Data (`stash.db` and encrypted `blobs/`) lives in the `/data` volume.
 
 Deployment templates live in [deploy/](deploy/). On your local machine, build and upload to a private staging directory:
 ```bash
+npm --prefix web run check && npm --prefix web run build
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o dist/stash-linux-amd64 .
 ssh admin@vps "mkdir -p ~/.cache/stash-deploy && chmod 700 ~/.cache/stash-deploy"
 scp dist/stash-linux-amd64 admin@vps:~/.cache/stash-deploy/stash

@@ -1,7 +1,10 @@
 .git
 data/
+dist/
 *.exe
 run.ps1
 run.sh
 docs/
 .env
+web/node_modules/
+web/dist/

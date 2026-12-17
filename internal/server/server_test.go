@@ -48,10 +48,14 @@ func testApp(t *testing.T) (*App, string) {
 func login(t *testing.T, srv http.Handler) *http.Cookie {
 	t.Helper()
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("POST", "/login", strings.NewReader(url.Values{"username": {"admin"}, "password": {"pw"}}.Encode()))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	body, _ := json.Marshal(map[string]string{"username": "admin", "password": "pw"})
+	r := httptest.NewRequest("POST", "/api/auth/login", bytes.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Origin", "http://example.com")
 	srv.ServeHTTP(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("login status %d: %s", w.Code, w.Body.String())
+	}
 	for _, c := range w.Result().Cookies() {
 		if c.Name == auth.CookieName {
 			return c
@@ -77,6 +81,31 @@ func do(srv http.Handler, c *http.Cookie, method, path string, body []byte, ctyp
 	return w
 }
 
+type itemsAPIResp struct {
+	Items   []apiVaultItem   `json:"items"`
+	Counts  store.TypeCounts `json:"counts"`
+	Tags    []store.TagCount `json:"tags"`
+	Page    int              `json:"page"`
+	HasMore bool             `json:"hasMore"`
+}
+
+func getItemsAPI(t *testing.T, srv http.Handler, c *http.Cookie, query string) itemsAPIResp {
+	t.Helper()
+	path := "/api/items"
+	if query != "" {
+		path += "?" + strings.TrimPrefix(query, "?")
+	}
+	w := do(srv, c, "GET", path, nil, "")
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET %s failed: %d %s", path, w.Code, w.Body.String())
+	}
+	var out itemsAPIResp
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatalf("decode %s: %v", path, err)
+	}
+	return out
+}
+
 func form(fields map[string]string, fname string, content []byte) ([]byte, string) {
 	var b bytes.Buffer
 	m := multipart.NewWriter(&b)
@@ -94,27 +123,37 @@ func form(fields map[string]string, fname string, content []byte) ([]byte, strin
 func TestAuthRequiredAndLogoutRevocation(t *testing.T) {
 	a, _ := testApp(t)
 	srv := a.Routes()
-	w := do(srv, nil, "GET", "/", nil, "")
-	if w.Code != 303 || w.Header().Get("Location") != "/login" {
-		t.Fatal("expected redirect", w.Code)
+
+	// Embedded Svelte SPA index.html is served at /
+	spa := do(srv, nil, "GET", "/", nil, "")
+	if spa.Code != 200 || !strings.Contains(spa.Body.String(), `<div id="app"></div>`) {
+		t.Fatalf("expected Svelte SPA shell at /, got %d", spa.Code)
 	}
-	w = httptest.NewRecorder()
-	r := httptest.NewRequest("POST", "/login", strings.NewReader("username=admin&password=bad"))
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	r.Header.Set("Origin", "http://example.com")
-	srv.ServeHTTP(w, r)
+
+	// API endpoints require authentication
+	if w := do(srv, nil, "GET", "/api/auth/me", nil, ""); w.Code != 401 {
+		t.Fatal("expected 401 from /api/auth/me", w.Code)
+	}
+	if w := do(srv, nil, "GET", "/api/items", nil, ""); w.Code != 401 {
+		t.Fatal("expected 401 from /api/items", w.Code)
+	}
+
+	badLogin, _ := json.Marshal(map[string]string{"username": "admin", "password": "bad"})
+	w := do(srv, nil, "POST", "/api/auth/login", badLogin, "application/json")
 	if w.Code != 401 || !strings.Contains(w.Body.String(), "Invalid") {
-		t.Fatal("bad login should fail", w.Code)
+		t.Fatal("bad login should fail", w.Code, w.Body.String())
 	}
+
 	c := login(t, srv)
-	if !c.HttpOnly || do(srv, c, "GET", "/", nil, "").Code != 200 {
+	if !c.HttpOnly || do(srv, c, "GET", "/api/auth/me", nil, "").Code != 200 {
 		t.Fatal("login failed")
 	}
-	if do(srv, &http.Cookie{Name: auth.CookieName, Value: "x.1.y"}, "GET", "/", nil, "").Code != 303 {
+	if do(srv, &http.Cookie{Name: auth.CookieName, Value: "x.1.y"}, "GET", "/api/items", nil, "").Code != 401 {
 		t.Fatal("forged cookie accepted")
 	}
-	lw := do(srv, c, "POST", "/logout", nil, "")
-	if lw.Code != 303 {
+
+	lw := do(srv, c, "POST", "/api/auth/logout", nil, "")
+	if lw.Code != 200 {
 		t.Fatal("logout failed", lw.Code)
 	}
 	var cleared bool
@@ -126,7 +165,7 @@ func TestAuthRequiredAndLogoutRevocation(t *testing.T) {
 	if !cleared {
 		t.Fatal("logout did not set MaxAge < 0")
 	}
-	if do(srv, c, "GET", "/", nil, "").Code != 303 {
+	if do(srv, c, "GET", "/api/items", nil, "").Code != 401 {
 		t.Fatal("revoked session cookie was still accepted")
 	}
 }
@@ -137,29 +176,29 @@ func TestLifecycle(t *testing.T) {
 	c := login(t, srv)
 
 	b, ct := form(map[string]string{"type": "snippet", "title": "ssh", "body": "SECRET-TEXT-123"}, "", nil)
-	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", b, ct); w.Code != 303 && w.Code != 201 {
 		t.Fatal("create snippet", w.Code)
 	}
 	b, ct = form(map[string]string{"type": "file"}, "../../etc/passwd", []byte("FILE-CONTENT-XYZ"))
-	do(srv, c, "POST", "/items", b, ct)
+	do(srv, c, "POST", "/api/items", b, ct)
 	b, ct = form(map[string]string{"type": "note", "title": "n", "body": "hello world"}, "", nil)
-	do(srv, c, "POST", "/items", b, ct)
+	do(srv, c, "POST", "/api/items", b, ct)
 
-	body := do(srv, c, "GET", "/", nil, "").Body.String()
-	if !(strings.Index(body, "hello world") < strings.Index(body, "SECRET-TEXT-123")) {
-		t.Fatal("not newest-first")
+	all := getItemsAPI(t, srv, c, "")
+	if len(all.Items) != 3 || all.Items[0].Body != "hello world" || all.Items[2].Body != "SECRET-TEXT-123" {
+		t.Fatalf("not newest-first: %+v", all.Items)
 	}
-	if n := strings.Count(do(srv, c, "GET", "/?type=file", nil, "").Body.String(), `class="card item"`); n != 1 {
-		t.Fatal("type filter", n)
+	if filesOnly := getItemsAPI(t, srv, c, "type=file"); len(filesOnly.Items) != 1 {
+		t.Fatal("type filter", len(filesOnly.Items))
 	}
-	if body := do(srv, c, "GET", "/?q=passwd&type=file", nil, "").Body.String(); !strings.Contains(body, "passwd") {
-		t.Fatal("filename search")
+	if searchFile := getItemsAPI(t, srv, c, "q=passwd&type=file"); len(searchFile.Items) != 1 || searchFile.Items[0].Filename != "passwd" {
+		t.Fatal("filename search", searchFile.Items)
 	}
-	if body := do(srv, c, "GET", "/?q=secret-text&type=note", nil, "").Body.String(); strings.Contains(body, "SECRET-TEXT") {
-		t.Fatal("combined filter leaked")
+	if combined := getItemsAPI(t, srv, c, "q=secret-text&type=note"); len(combined.Items) != 0 {
+		t.Fatal("combined filter leaked", combined.Items)
 	}
 
-	w := do(srv, c, "GET", "/items/2/download", nil, "")
+	w := do(srv, c, "GET", "/api/items/2/download", nil, "")
 	if w.Body.String() != "FILE-CONTENT-XYZ" || !strings.Contains(w.Header().Get("Content-Disposition"), "passwd") {
 		t.Fatal("download", w.Header())
 	}
@@ -183,11 +222,11 @@ func TestLifecycle(t *testing.T) {
 		t.Fatal("blob missing")
 	}
 
-	if w := do(srv, c, "POST", "/items/2/delete", nil, ""); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items/2/delete", nil, ""); w.Code != 303 && w.Code != 204 {
 		t.Fatal("delete", w.Code)
 	}
 	blobs, _ = os.ReadDir(filepath.Join(dir, "blobs"))
-	if len(blobs) != 0 || do(srv, c, "GET", "/items/2/download", nil, "").Code != 404 {
+	if len(blobs) != 0 || do(srv, c, "GET", "/api/items/2/download", nil, "").Code != 404 {
 		t.Fatal("blob/item not removed")
 	}
 }
@@ -197,7 +236,7 @@ func TestCSRF(t *testing.T) {
 	srv := a.Routes()
 	c := login(t, srv)
 
-	r := httptest.NewRequest("POST", "/items/1/delete", nil)
+	r := httptest.NewRequest("POST", "/api/items/1/delete", nil)
 	r.AddCookie(c)
 	r.Header.Set("Origin", "https://evil.example")
 	w := httptest.NewRecorder()
@@ -206,7 +245,7 @@ func TestCSRF(t *testing.T) {
 		t.Fatal("cross-origin accepted", w.Code)
 	}
 
-	r2 := httptest.NewRequest("POST", "/items/1/delete", nil)
+	r2 := httptest.NewRequest("POST", "/api/items/1/delete", nil)
 	r2.AddCookie(c)
 	w2 := httptest.NewRecorder()
 	srv.ServeHTTP(w2, r2)
@@ -214,7 +253,7 @@ func TestCSRF(t *testing.T) {
 		t.Fatal("missing origin headers should fail closed, got", w2.Code)
 	}
 
-	r3 := httptest.NewRequest("POST", "/items/1/delete", nil)
+	r3 := httptest.NewRequest("POST", "/api/items/1/delete", nil)
 	r3.AddCookie(c)
 	r3.Header.Set("Origin", "https://example.com")
 	w3 := httptest.NewRecorder()
@@ -230,9 +269,9 @@ func TestTrustedProxyRateLimit(t *testing.T) {
 
 	attempt := func(xff string) int {
 		w := httptest.NewRecorder()
-		r := httptest.NewRequest("POST", "/login", strings.NewReader("username=admin&password=wrong"))
+		r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"admin","password":"wrong"}`))
 		r.RemoteAddr = "127.0.0.1:54321"
-		r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		r.Header.Set("Content-Type", "application/json")
 		r.Header.Set("Origin", "http://example.com")
 		r.Header.Set("X-Forwarded-For", xff)
 		srv.ServeHTTP(w, r)
@@ -266,10 +305,10 @@ func TestFolderUpload(t *testing.T) {
 		_, _ = fw.Write([]byte(content))
 	}
 	_ = m.Close()
-	if w := do(srv, c, "POST", "/items", b.Bytes(), m.FormDataContentType()); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", b.Bytes(), m.FormDataContentType()); w.Code != 303 && w.Code != 201 {
 		t.Fatal("folder create", w.Code, w.Body.String())
 	}
-	w := do(srv, c, "GET", "/items/1/download", nil, "")
+	w := do(srv, c, "GET", "/api/items/1/download", nil, "")
 	if !strings.Contains(w.Header().Get("Content-Disposition"), "proj.zip") {
 		t.Fatal(w.Header())
 	}
@@ -287,7 +326,7 @@ func TestFolderUpload(t *testing.T) {
 }
 
 func TestMarkdownNote(t *testing.T) {
-	out := string(renderMarkdown("# Hi\n\n```\nfunc a() {\n    indented\n}\n```\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))"))
+	out := renderMarkdown("# Hi\n\n```\nfunc a() {\n    indented\n}\n```\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))")
 	if !strings.Contains(out, "<h1>Hi</h1>") || !strings.Contains(out, "    indented") {
 		t.Fatal(out)
 	}
@@ -302,19 +341,20 @@ func TestEditAndPreview(t *testing.T) {
 	c := login(t, srv)
 
 	sb, sct := form(map[string]string{"type": "snippet", "title": "Old", "body": "v1"}, "", nil)
-	if w := do(srv, c, "POST", "/items", sb, sct); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", sb, sct); w.Code != 303 && w.Code != 201 {
 		t.Fatal("create snippet", w.Code)
 	}
 	ef := url.Values{"title": {"New Title"}, "body": {"v2-updated"}}
-	if w := do(srv, c, "POST", "/items/1/edit", []byte(ef.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items/1/edit", []byte(ef.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 && w.Code != 204 {
 		t.Fatal("edit snippet", w.Code, w.Body.String())
 	}
 	bad := url.Values{"title": {"New Title"}, "body": {"   "}}
-	if w := do(srv, c, "POST", "/items/1/edit", []byte(bad.Encode()), "application/x-www-form-urlencoded"); w.Code != 400 {
+	if w := do(srv, c, "POST", "/api/items/1/edit", []byte(bad.Encode()), "application/x-www-form-urlencoded"); w.Code != 400 {
 		t.Fatal("expected 400 for empty body, got", w.Code)
 	}
-	if w := do(srv, c, "GET", "/", nil, ""); !strings.Contains(w.Body.String(), "New Title") || !strings.Contains(w.Body.String(), "v2-updated") {
-		t.Fatal("edited snippet not in feed")
+	res := getItemsAPI(t, srv, c, "")
+	if len(res.Items) != 1 || res.Items[0].Title != "New Title" || res.Items[0].Body != "v2-updated" {
+		t.Fatalf("edited snippet mismatch: %+v", res.Items)
 	}
 
 	for _, tc := range []struct {
@@ -331,26 +371,36 @@ func TestEditAndPreview(t *testing.T) {
 		fw, _ := m.CreateFormFile("file", tc.name)
 		_, _ = fw.Write([]byte(tc.body))
 		_ = m.Close()
-		if w := do(srv, c, "POST", "/items", b.Bytes(), m.FormDataContentType()); w.Code != 303 {
+		if w := do(srv, c, "POST", "/api/items", b.Bytes(), m.FormDataContentType()); w.Code != 303 && w.Code != 201 {
 			t.Fatal("upload", tc.name, w.Code)
 		}
 	}
 
 	rf := url.Values{"title": {"Renamed Log"}}
-	if w := do(srv, c, "POST", "/items/2/edit", []byte(rf.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items/2/edit", []byte(rf.Encode()), "application/x-www-form-urlencoded"); w.Code != 303 && w.Code != 204 {
 		t.Fatal("edit file title", w.Code)
 	}
-	if w := do(srv, c, "GET", "/", nil, ""); !strings.Contains(w.Body.String(), "Renamed Log") || !strings.Contains(w.Body.String(), `data-src="/items/2/preview"`) || !strings.Contains(w.Body.String(), `class="btn ico copy" type="button" data-src="/items/2/preview"`) || !strings.Contains(w.Body.String(), `<audio src="/items/3/preview"`) {
-		t.Fatal("expected renamed file, text preview, copy button, and audio preview in feed")
+	res = getItemsAPI(t, srv, c, "type=file")
+	var foundLog, foundAudio bool
+	for _, it := range res.Items {
+		if it.ID == 2 && it.Title == "Renamed Log" && it.MediaKind == "text" {
+			foundLog = true
+		}
+		if it.ID == 3 && it.MediaKind == "audio" {
+			foundAudio = true
+		}
+	}
+	if !foundLog || !foundAudio {
+		t.Fatalf("expected renamed text file and audio mediaKind in API items: %+v", res.Items)
 	}
 
-	if w := do(srv, c, "GET", "/items/2/preview", nil, ""); w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") || w.Header().Get("Cache-Control") != "no-store" || w.Body.String() != "line1\nline2" {
+	if w := do(srv, c, "GET", "/api/items/2/preview", nil, ""); w.Code != 200 || !strings.HasPrefix(w.Header().Get("Content-Type"), "text/plain") || w.Header().Get("Cache-Control") != "no-store" || w.Body.String() != "line1\nline2" {
 		t.Fatal("text preview", w.Code, w.Header().Get("Content-Type"), w.Header().Get("Cache-Control"))
 	}
-	if w := do(srv, c, "GET", "/items/3/preview", nil, ""); w.Code != 200 || w.Header().Get("Content-Type") != "audio/mpeg" || w.Body.String() != "ID3-fake-audio" {
+	if w := do(srv, c, "GET", "/api/items/3/preview", nil, ""); w.Code != 200 || w.Header().Get("Content-Type") != "audio/mpeg" || w.Body.String() != "ID3-fake-audio" {
 		t.Fatal("audio preview", w.Code, w.Header().Get("Content-Type"), w.Body.String())
 	}
-	if w := do(srv, c, "GET", "/items/4/preview", nil, ""); w.Code != 200 || w.Header().Get("Content-Type") != "video/mp4" || w.Header().Get("Cache-Control") != "no-store" {
+	if w := do(srv, c, "GET", "/api/items/4/preview", nil, ""); w.Code != 200 || w.Header().Get("Content-Type") != "video/mp4" || w.Header().Get("Cache-Control") != "no-store" {
 		t.Fatal("mp4 preview MIME/cache", w.Code, w.Header().Get("Content-Type"), w.Header().Get("Cache-Control"))
 	}
 }
@@ -362,28 +412,28 @@ func TestPinItem(t *testing.T) {
 
 	for _, body := range []string{"FIRST-ITEM", "SECOND-ITEM"} {
 		b, ct := form(map[string]string{"type": "snippet", "body": body}, "", nil)
-		if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+		if w := do(srv, c, "POST", "/api/items", b, ct); w.Code != 303 && w.Code != 201 {
 			t.Fatal("create", w.Code)
 		}
 	}
-	feed := do(srv, c, "GET", "/", nil, "").Body.String()
-	if !(strings.Index(feed, "SECOND-ITEM") < strings.Index(feed, "FIRST-ITEM")) {
+	res := getItemsAPI(t, srv, c, "")
+	if res.Items[0].Body != "SECOND-ITEM" || res.Items[1].Body != "FIRST-ITEM" {
 		t.Fatal("expected newest-first before pin")
 	}
 
-	if w := do(srv, c, "POST", "/items/1/pin", nil, ""); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items/1/pin", nil, ""); w.Code != 303 && w.Code != 204 {
 		t.Fatal("pin", w.Code)
 	}
-	feed = do(srv, c, "GET", "/", nil, "").Body.String()
-	if !(strings.Index(feed, "FIRST-ITEM") < strings.Index(feed, "SECOND-ITEM")) || !strings.Contains(feed, `class="pin-ico"`) {
+	res = getItemsAPI(t, srv, c, "")
+	if res.Items[0].Body != "FIRST-ITEM" || !res.Items[0].Pinned {
 		t.Fatal("expected pinned item first")
 	}
 
-	if w := do(srv, c, "POST", "/items/1/pin", nil, ""); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items/1/pin", nil, ""); w.Code != 303 && w.Code != 204 {
 		t.Fatal("unpin", w.Code)
 	}
-	feed = do(srv, c, "GET", "/", nil, "").Body.String()
-	if !(strings.Index(feed, "SECOND-ITEM") < strings.Index(feed, "FIRST-ITEM")) {
+	res = getItemsAPI(t, srv, c, "")
+	if res.Items[0].Body != "SECOND-ITEM" || res.Items[1].Pinned {
 		t.Fatal("expected newest-first after unpin")
 	}
 }
@@ -394,22 +444,20 @@ func TestSecretText(t *testing.T) {
 	c := login(t, srv)
 
 	b, ct := form(map[string]string{"type": "secret", "title": "API Key", "body": "sk-super-secret-999"}, "", nil)
-	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", b, ct); w.Code != 303 && w.Code != 201 {
 		t.Fatal("create secret", w.Code)
 	}
 
-	feed := do(srv, c, "GET", "/?type=secret", nil, "").Body.String()
-	if !strings.Contains(feed, `class="badge secret"`) || !strings.Contains(feed, "••••••••••••••••") {
-		t.Fatal("expected masked secret in feed")
+	rawResp := do(srv, c, "GET", "/api/items?type=secret", nil, "").Body.String()
+	if strings.Contains(rawResp, "sk-super-secret-999") {
+		t.Fatal("secret plaintext leaked into /api/items JSON response")
 	}
-	if strings.Contains(feed, "sk-super-secret-999") {
-		t.Fatal("secret plaintext leaked into feed HTML (e.g. data-raw)")
-	}
-	if !strings.Contains(feed, "Secrets") || !strings.Contains(feed, "Reveal") {
-		t.Fatal("expected Secrets tab and Reveal button")
+	res := getItemsAPI(t, srv, c, "type=secret")
+	if len(res.Items) != 1 || res.Items[0].Type != "secret" || res.Items[0].Body != "" || res.Counts.Secrets != 1 {
+		t.Fatalf("unexpected secret list response: %+v", res)
 	}
 
-	bw := do(srv, c, "GET", "/items/1/body", nil, "")
+	bw := do(srv, c, "GET", "/api/items/1/body", nil, "")
 	if bw.Code != 200 || bw.Body.String() != "sk-super-secret-999" || bw.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("body endpoint: code=%d body=%q cc=%q", bw.Code, bw.Body.String(), bw.Header().Get("Cache-Control"))
 	}
@@ -418,7 +466,7 @@ func TestSecretText(t *testing.T) {
 func TestSecurityHeadersAndPlaceholders(t *testing.T) {
 	a, _ := testApp(t)
 	srv := a.Routes()
-	w := do(srv, nil, "GET", "/login", nil, "")
+	w := do(srv, nil, "GET", "/", nil, "")
 	csp := w.Header().Get("Content-Security-Policy")
 	if !strings.Contains(csp, "base-uri 'none'") || !strings.Contains(csp, "form-action 'self'") {
 		t.Fatalf("CSP missing directives: %q", csp)
@@ -445,16 +493,16 @@ func TestImageThumbnail(t *testing.T) {
 	}
 
 	b, ct := form(map[string]string{"type": "file", "title": "Photo"}, "photo.png", pngBuf.Bytes())
-	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", b, ct); w.Code != 303 && w.Code != 201 {
 		t.Fatal("upload image", w.Code)
 	}
 
-	feed := do(srv, c, "GET", "/", nil, "").Body.String()
-	if !strings.Contains(feed, `src="/items/1/thumb"`) || !strings.Contains(feed, `href="/items/1/preview"`) {
-		t.Fatal("expected /thumb img and /preview link in feed")
+	res := getItemsAPI(t, srv, c, "")
+	if len(res.Items) != 1 || res.Items[0].MediaKind != "image" {
+		t.Fatalf("expected image mediaKind in API list: %+v", res.Items)
 	}
 
-	tw := do(srv, c, "GET", "/items/1/thumb", nil, "")
+	tw := do(srv, c, "GET", "/api/items/1/thumb", nil, "")
 	if tw.Code != 200 || tw.Header().Get("Content-Type") != "image/jpeg" || tw.Header().Get("Cache-Control") != "no-store" {
 		t.Fatalf("thumb response: code=%d ct=%q cc=%q", tw.Code, tw.Header().Get("Content-Type"), tw.Header().Get("Cache-Control"))
 	}
@@ -471,7 +519,7 @@ func TestImageThumbnail(t *testing.T) {
 		t.Fatalf("expected blob + encrypted thumb on disk, got %d files", len(blobs))
 	}
 
-	if w := do(srv, c, "POST", "/items/1/delete", nil, ""); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items/1/delete", nil, ""); w.Code != 303 && w.Code != 204 {
 		t.Fatal("delete", w.Code)
 	}
 	blobs, _ = os.ReadDir(filepath.Join(dir, "blobs"))
@@ -485,9 +533,9 @@ func TestQREndpoint(t *testing.T) {
 	srv := a.Routes()
 	c := login(t, srv)
 	b, ct := form(map[string]string{"type": "snippet", "title": "WiFi", "body": "WIFI:S:Home;T:WPA;P:secret;;"}, "", nil)
-	do(srv, c, "POST", "/items", b, ct)
+	do(srv, c, "POST", "/api/items", b, ct)
 
-	qw := do(srv, c, "GET", "/items/1/qr", nil, "")
+	qw := do(srv, c, "GET", "/api/items/1/qr", nil, "")
 	if qw.Code != 200 || !strings.HasPrefix(qw.Header().Get("Content-Type"), "image/svg+xml") || !strings.Contains(qw.Body.String(), "<svg") {
 		t.Fatalf("qr endpoint failed: code=%d ct=%q", qw.Code, qw.Header().Get("Content-Type"))
 	}
@@ -512,12 +560,12 @@ func TestTTLExpirationAndBurnAfterRead(t *testing.T) {
 	}
 
 	b, ct := form(map[string]string{"type": "snippet", "title": "OneTime", "body": "BURN-PAYLOAD-777", "burn": "1"}, "", nil)
-	if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", b, ct); w.Code != 303 && w.Code != 201 {
 		t.Fatal("create burn text", w.Code)
 	}
-	feed := do(srv, c, "GET", "/", nil, "").Body.String()
-	if strings.Contains(feed, "BURN-PAYLOAD-777") {
-		t.Fatal("burn-after-read plaintext leaked in feed HTML")
+	listJSON := do(srv, c, "GET", "/api/items", nil, "").Body.String()
+	if strings.Contains(listJSON, "BURN-PAYLOAD-777") {
+		t.Fatal("burn-after-read plaintext leaked in /api/items JSON")
 	}
 	items, _, _ := a.Store().List("", "", 10, 0)
 	if len(items) != 1 {
@@ -525,31 +573,31 @@ func TestTTLExpirationAndBurnAfterRead(t *testing.T) {
 	}
 	burnID := strconv.FormatInt(items[0].ID, 10)
 
-	if w := do(srv, c, "GET", "/items/"+burnID+"/body", nil, ""); w.Code != http.StatusConflict {
+	if w := do(srv, c, "GET", "/api/items/"+burnID+"/body", nil, ""); w.Code != http.StatusConflict {
 		t.Fatalf("expected 409 without ?burn=1, got %d", w.Code)
 	}
-	bw := do(srv, c, "GET", "/items/"+burnID+"/body?burn=1", nil, "")
+	bw := do(srv, c, "GET", "/api/items/"+burnID+"/body?burn=1", nil, "")
 	if bw.Code != 200 || bw.Body.String() != "BURN-PAYLOAD-777" || bw.Header().Get("X-Stash-Burned") != "1" {
 		t.Fatalf("burn body read failed: code=%d body=%q", bw.Code, bw.Body.String())
 	}
-	if w := do(srv, c, "GET", "/items/"+burnID+"/body?burn=1", nil, ""); w.Code != 404 {
+	if w := do(srv, c, "GET", "/api/items/"+burnID+"/body?burn=1", nil, ""); w.Code != 404 {
 		t.Fatalf("expected 404 after burn, got %d", w.Code)
 	}
 
 	fb, fct := form(map[string]string{"type": "file", "title": "BurnKey", "burn": "1"}, "id_ed25519", []byte("SSH-PRIVATE-BURN-KEY"))
-	if w := do(srv, c, "POST", "/items", fb, fct); w.Code != 303 {
+	if w := do(srv, c, "POST", "/api/items", fb, fct); w.Code != 303 && w.Code != 201 {
 		t.Fatal("create burn file", w.Code)
 	}
 	items, _, _ = a.Store().List("", "", 10, 0)
 	fID := strconv.FormatInt(items[0].ID, 10)
-	if w := do(srv, c, "GET", "/items/"+fID+"/preview", nil, ""); w.Code != 404 {
+	if w := do(srv, c, "GET", "/api/items/"+fID+"/preview", nil, ""); w.Code != 404 {
 		t.Fatalf("burn file should block preview, got %d", w.Code)
 	}
-	dw := do(srv, c, "GET", "/items/"+fID+"/download", nil, "")
+	dw := do(srv, c, "GET", "/api/items/"+fID+"/download", nil, "")
 	if dw.Code != 200 || dw.Body.String() != "SSH-PRIVATE-BURN-KEY" {
 		t.Fatalf("burn file download failed: %d", dw.Code)
 	}
-	if w := do(srv, c, "GET", "/items/"+fID+"/download", nil, ""); w.Code != 404 {
+	if w := do(srv, c, "GET", "/api/items/"+fID+"/download", nil, ""); w.Code != 404 {
 		t.Fatalf("expected 404 on second download of burned file, got %d", w.Code)
 	}
 	if blobs, _ := os.ReadDir(filepath.Join(dir, "blobs")); len(blobs) != 0 {
@@ -563,31 +611,26 @@ func TestTagsSortingFilteredCountsAndChecklist(t *testing.T) {
 	c := login(t, srv)
 
 	b1, ct1 := form(map[string]string{"type": "snippet", "title": "Zeta", "body": "short", "tags": "#SSH, Prod"}, "", nil)
-	do(srv, c, "POST", "/items", b1, ct1)
+	do(srv, c, "POST", "/api/items", b1, ct1)
 
 	mdBody := "# Runbook\n- [ ] First task\n```\n- [ ] Ignored fenced task\n```\n- [x] Second task"
 	b2, ct2 := form(map[string]string{"type": "note", "title": "Alpha", "body": mdBody, "tags": "prod, ops"}, "", nil)
-	do(srv, c, "POST", "/items", b2, ct2)
+	do(srv, c, "POST", "/api/items", b2, ct2)
 
-	tagFeed := do(srv, c, "GET", "/?tag=ssh", nil, "").Body.String()
-	if !strings.Contains(tagFeed, "Zeta") || strings.Contains(tagFeed, "Alpha") {
-		t.Fatal("tag filter failed")
+	tagRes := getItemsAPI(t, srv, c, "tag=ssh")
+	if len(tagRes.Items) != 1 || tagRes.Items[0].Title != "Zeta" || tagRes.Counts.All != 1 {
+		t.Fatalf("tag filter or counts failed: %+v", tagRes)
 	}
 
-	tabsHTML := do(srv, c, "GET", "/?partial=tabs&tag=ssh", nil, "").Body.String()
-	if !strings.Contains(tabsHTML, `All <span class="cnt">1</span>`) {
-		t.Fatalf("filtered tabs count mismatch: %s", tabsHTML)
+	sortedRes := getItemsAPI(t, srv, c, "sort=title")
+	if len(sortedRes.Items) != 2 || sortedRes.Items[0].Title != "Alpha" || sortedRes.Items[1].Title != "Zeta" {
+		t.Fatalf("sort=title failed: %+v", sortedRes.Items)
 	}
 
-	sortedFeed := do(srv, c, "GET", "/?sort=title", nil, "").Body.String()
-	if !(strings.Index(sortedFeed, "Alpha") < strings.Index(sortedFeed, "Zeta")) {
-		t.Fatal("sort=title failed")
-	}
-
-	if w := do(srv, c, "POST", "/items/2/toggle-task", []byte("index=0"), "application/x-www-form-urlencoded"); w.Code != 204 {
+	if w := do(srv, c, "POST", "/api/items/2/toggle-task", []byte("index=0"), "application/x-www-form-urlencoded"); w.Code != 204 {
 		t.Fatalf("toggle task 0: %d %s", w.Code, w.Body.String())
 	}
-	if w := do(srv, c, "POST", "/items/2/toggle-task", []byte("index=1"), "application/x-www-form-urlencoded"); w.Code != 204 {
+	if w := do(srv, c, "POST", "/api/items/2/toggle-task", []byte("index=1"), "application/x-www-form-urlencoded"); w.Code != 204 {
 		t.Fatalf("toggle task 1: %d %s", w.Code, w.Body.String())
 	}
 	it, err := a.Store().Get(2)
@@ -615,27 +658,27 @@ func TestZipBrowserAndExpandedPreviews(t *testing.T) {
 		_, _ = fw.Write([]byte(content))
 	}
 	_ = m.Close()
-	do(srv, c, "POST", "/items", b.Bytes(), m.FormDataContentType())
+	do(srv, c, "POST", "/api/items", b.Bytes(), m.FormDataContentType())
 
-	zw := do(srv, c, "GET", "/items/1/zip", nil, "")
+	zw := do(srv, c, "GET", "/api/items/1/zip", nil, "")
 	if zw.Code != 200 || !strings.Contains(zw.Body.String(), "bundle/main.go") || !strings.Contains(zw.Body.String(), "bundle/sub/readme.md") {
 		t.Fatalf("zip list failed: code=%d body=%s", zw.Code, zw.Body.String())
 	}
-	ew := do(srv, c, "GET", "/items/1/zip/entry?name="+url.QueryEscape("bundle/main.go"), nil, "")
+	ew := do(srv, c, "GET", "/api/items/1/zip/entry?name="+url.QueryEscape("bundle/main.go"), nil, "")
 	if ew.Code != 200 || ew.Body.String() != "package main" || !strings.Contains(ew.Header().Get("Content-Disposition"), "main.go") {
 		t.Fatalf("zip single entry download failed: code=%d body=%q", ew.Code, ew.Body.String())
 	}
 
 	db, dct := form(map[string]string{"type": "file"}, "Dockerfile", []byte("FROM scratch"))
-	do(srv, c, "POST", "/items", db, dct)
-	pw := do(srv, c, "GET", "/items/2/preview", nil, "")
+	do(srv, c, "POST", "/api/items", db, dct)
+	pw := do(srv, c, "GET", "/api/items/2/preview", nil, "")
 	if pw.Code != 200 || !strings.HasPrefix(pw.Header().Get("Content-Type"), "text/plain") || pw.Body.String() != "FROM scratch" {
 		t.Fatalf("Dockerfile preview failed: %d %q", pw.Code, pw.Header().Get("Content-Type"))
 	}
 
 	pb, pct := form(map[string]string{"type": "file"}, "doc.pdf", []byte("%PDF-1.7 fake"))
-	do(srv, c, "POST", "/items", pb, pct)
-	pdfW := do(srv, c, "GET", "/items/3/preview", nil, "")
+	do(srv, c, "POST", "/api/items", pb, pct)
+	pdfW := do(srv, c, "GET", "/api/items/3/preview", nil, "")
 	if pdfW.Code != 200 || pdfW.Header().Get("Content-Type") != "application/pdf" || pdfW.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
 		t.Fatalf("PDF preview headers failed: code=%d ct=%q xfo=%q", pdfW.Code, pdfW.Header().Get("Content-Type"), pdfW.Header().Get("X-Frame-Options"))
 	}
@@ -647,17 +690,22 @@ func TestScopedSharesBotSafe(t *testing.T) {
 	c := login(t, srv)
 
 	b, ct := form(map[string]string{"type": "secret", "title": "DeployToken", "body": "SHARED-SECRET-9000"}, "", nil)
-	do(srv, c, "POST", "/items", b, ct)
+	do(srv, c, "POST", "/api/items", b, ct)
 
 	tok, sh, err := a.Store().CreateShare(1, time.Hour, 1)
 	if err != nil || sh.ID == 0 {
 		t.Fatalf("CreateShare: %v", err)
 	}
 
+	// Multiple GET hits (preview bots + SPA inspect) must neither leak plaintext nor consume views.
 	for i := 0; i < 3; i++ {
 		gw := do(srv, nil, "GET", "/s/"+tok, nil, "")
 		if gw.Code != 200 || strings.Contains(gw.Body.String(), "SHARED-SECRET-9000") {
 			t.Fatalf("GET share landing leaked or failed on hit %d: code=%d", i, gw.Code)
+		}
+		iw := do(srv, nil, "GET", "/api/shares/"+tok, nil, "")
+		if iw.Code != 200 || strings.Contains(iw.Body.String(), "SHARED-SECRET-9000") {
+			t.Fatalf("GET /api/shares inspect leaked or failed on hit %d: code=%d", i, iw.Code)
 		}
 	}
 
@@ -665,13 +713,16 @@ func TestScopedSharesBotSafe(t *testing.T) {
 		t.Fatalf("share QR failed: %d", qrw.Code)
 	}
 
-	cw := do(srv, nil, "POST", "/s/"+tok+"?raw=1", nil, "")
-	if cw.Code != 200 || cw.Body.String() != "SHARED-SECRET-9000" {
+	cw := do(srv, nil, "POST", "/api/shares/"+tok+"/consume", nil, "")
+	if cw.Code != 200 || !strings.Contains(cw.Body.String(), "SHARED-SECRET-9000") {
 		t.Fatalf("consume share failed: code=%d body=%q", cw.Code, cw.Body.String())
 	}
 
-	if w := do(srv, nil, "POST", "/s/"+tok+"?raw=1", nil, ""); w.Code != 404 {
+	if w := do(srv, nil, "POST", "/api/shares/"+tok+"/consume", nil, ""); w.Code != 404 {
 		t.Fatalf("expected 404 on exhausted one-time share, got %d", w.Code)
+	}
+	if w := do(srv, nil, "GET", "/s/"+tok, nil, ""); w.Code != 404 {
+		t.Fatalf("expected 404 status on exhausted share landing, got %d", w.Code)
 	}
 }
 
@@ -680,7 +731,7 @@ func TestPWAShareTargetSessionsAndBackup(t *testing.T) {
 	srv := a.Routes()
 
 	b, ct := form(map[string]string{"type": "snippet", "title": "NoBearer", "body": "NO-BEARER-DATA"}, "", nil)
-	r := httptest.NewRequest("POST", "/items", bytes.NewReader(b))
+	r := httptest.NewRequest("POST", "/api/items", bytes.NewReader(b))
 	r.Header.Set("Content-Type", ct)
 	r.Header.Set("Authorization", "Bearer some-token-0123456789abcdef")
 	w := httptest.NewRecorder()
@@ -719,24 +770,24 @@ func TestPWAShareTargetSessionsAndBackup(t *testing.T) {
 		t.Fatalf("expected 303 for OS share-target, got %d", ow.Code)
 	}
 
-	stW := do(srv, c1, "GET", "/vault/status", nil, "")
+	stW := do(srv, c1, "GET", "/api/vault/status", nil, "")
 	if stW.Code != 200 || !strings.Contains(stW.Body.String(), `"active_sessions":2`) {
 		t.Fatalf("vault status failed: code=%d body=%s", stW.Code, stW.Body.String())
 	}
-	if rw := do(srv, c1, "POST", "/vault/sessions/revoke-others", nil, ""); rw.Code != 200 {
+	if rw := do(srv, c1, "POST", "/api/vault/sessions/revoke-others", nil, ""); rw.Code != 200 {
 		t.Fatalf("revoke-others failed: %d", rw.Code)
 	}
-	if do(srv, c1, "GET", "/", nil, "").Code != 200 {
+	if do(srv, c1, "GET", "/api/items", nil, "").Code != 200 {
 		t.Fatal("current session c1 should remain valid")
 	}
-	if do(srv, c2, "GET", "/", nil, "").Code != 303 {
+	if do(srv, c2, "GET", "/api/items", nil, "").Code != 401 {
 		t.Fatal("other session c2 should have been revoked")
 	}
 
 	fb, fct := form(map[string]string{"type": "file"}, "secret.bin", []byte("BACKUP-SECRET-BLOB-DATA"))
-	do(srv, c1, "POST", "/items", fb, fct)
+	do(srv, c1, "POST", "/api/items", fb, fct)
 
-	bkpW := do(srv, c1, "GET", "/vault/backup", nil, "")
+	bkpW := do(srv, c1, "GET", "/api/vault/backup", nil, "")
 	if bkpW.Code != 200 || bkpW.Header().Get("Content-Type") != "application/zip" {
 		t.Fatalf("backup failed: code=%d ct=%q", bkpW.Code, bkpW.Header().Get("Content-Type"))
 	}
@@ -780,37 +831,28 @@ func TestFileSectionPills(t *testing.T) {
 	}
 	for _, u := range uploads {
 		b, ct := form(map[string]string{"type": "file", "title": u.title}, u.name, []byte("DATA-"+u.name))
-		if w := do(srv, c, "POST", "/items", b, ct); w.Code != 303 {
+		if w := do(srv, c, "POST", "/api/items", b, ct); w.Code != 303 && w.Code != 201 {
 			t.Fatalf("upload %s: %d", u.name, w.Code)
 		}
 	}
 
 	checks := []struct {
-		sec, want, notWant string
+		sec, want string
 	}{
-		{"image", "ArchImg", "SpecDoc"},
-		{"document", "SpecDoc", "ArchImg"},
-		{"media", "DemoVid", "SpecDoc"},
-		{"archive", "TarArch", "RawKey"},
+		{"image", "ArchImg"},
+		{"document", "SpecDoc"},
+		{"media", "DemoVid"},
+		{"archive", "TarArch"},
 	}
 	for _, tc := range checks {
-		html := do(srv, c, "GET", "/?type="+tc.sec, nil, "").Body.String()
-		if !strings.Contains(html, tc.want) || strings.Contains(html, tc.notWant) {
-			t.Fatalf("section %q filter failed: expected %q without %q", tc.sec, tc.want, tc.notWant)
+		res := getItemsAPI(t, srv, c, "type="+tc.sec)
+		if len(res.Items) != 1 || res.Items[0].Title != tc.want {
+			t.Fatalf("section %q filter failed: got %+v", tc.sec, res.Items)
 		}
 	}
-	tabs := do(srv, c, "GET", "/?partial=tabs", nil, "").Body.String()
-	for _, wantPill := range []string{
-		`Images <span class="cnt">1</span>`,
-		`Documents <span class="cnt">1</span>`,
-		`Media <span class="cnt">1</span>`,
-		`Archives <span class="cnt">1</span>`,
-		`Files <span class="cnt">5</span>`,
-		`All <span class="cnt">5</span>`,
-	} {
-		if !strings.Contains(tabs, wantPill) {
-			t.Fatalf("tabs output missing %q:\n%s", wantPill, tabs)
-		}
+	all := getItemsAPI(t, srv, c, "")
+	if all.Counts.Images != 1 || all.Counts.Documents != 1 || all.Counts.Media != 1 || all.Counts.Archives != 1 || all.Counts.Files != 5 || all.Counts.All != 5 {
+		t.Fatalf("counts mismatch: %+v", all.Counts)
 	}
 }
 
@@ -819,10 +861,10 @@ func TestLoopbackProxyClientIPAndSessionRefresh(t *testing.T) {
 	srv := a.Routes()
 
 	w := httptest.NewRecorder()
-	r := httptest.NewRequest("POST", "/login", strings.NewReader(url.Values{"username": {"admin"}, "password": {"pw"}}.Encode()))
+	r := httptest.NewRequest("POST", "/api/auth/login", strings.NewReader(`{"username":"admin","password":"pw"}`))
 	r.RemoteAddr = "127.0.0.1:44321"
 	r.Host = "redmatter.fun"
-	r.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Origin", "https://redmatter.fun")
 	r.Header.Set("X-Forwarded-For", "198.51.100.42")
 	r.Header.Set("X-Forwarded-Proto", "https")
@@ -840,7 +882,7 @@ func TestLoopbackProxyClientIPAndSessionRefresh(t *testing.T) {
 	}
 
 	sw := httptest.NewRecorder()
-	sr := httptest.NewRequest("GET", "/vault/status", nil)
+	sr := httptest.NewRequest("GET", "/api/vault/status", nil)
 	sr.RemoteAddr = "127.0.0.1:44322"
 	sr.Host = "redmatter.fun"
 	sr.Header.Set("X-Forwarded-For", "203.0.113.88")
@@ -911,7 +953,7 @@ func TestBundleCardLifecycle(t *testing.T) {
 			{"notes.txt", txt2},
 		},
 	)
-	r := httptest.NewRequest("POST", "/items", bytes.NewReader(b))
+	r := httptest.NewRequest("POST", "/api/items", bytes.NewReader(b))
 	r.Header.Set("Content-Type", ct)
 	r.Header.Set("Origin", "http://example.com")
 	r.Header.Set("Accept", "application/json")
@@ -928,15 +970,9 @@ func TestBundleCardLifecycle(t *testing.T) {
 		t.Fatalf("bad create response: %v %s", err, w.Body.String())
 	}
 
-	feedHTML := do(srv, c, "GET", "/", nil, "").Body.String()
-	if got := strings.Count(feedHTML, `class="card item`); got != 1 {
-		t.Fatalf("expected 1 single bundle card in feed, got %d", got)
-	}
-	if !strings.Contains(feedHTML, `data-type="bundle"`) ||
-		!strings.Contains(feedHTML, "Release Assets") ||
-		!strings.Contains(feedHTML, "3 files") ||
-		!strings.Contains(feedHTML, "bundle-gallery") {
-		t.Fatalf("bundle card markup missing expected elements")
+	res := getItemsAPI(t, srv, c, "")
+	if len(res.Items) != 1 || res.Items[0].Type != "bundle" || res.Items[0].Title != "Release Assets" || len(res.Items[0].Files) != 3 {
+		t.Fatalf("expected 1 bundle item with 3 files, got %+v", res.Items)
 	}
 
 	_ = filepath.Walk(dir, func(p string, info os.FileInfo, _ error) error {
@@ -949,14 +985,14 @@ func TestBundleCardLifecycle(t *testing.T) {
 		return nil
 	})
 
-	for _, query := range []string{"/?type=file", "/?type=image", "/?type=document", "/?q=shot.png", "/?tag=release"} {
-		html := do(srv, c, "GET", query, nil, "").Body.String()
-		if got := strings.Count(html, `class="card item`); got != 1 {
-			t.Fatalf("query %s: expected 1 bundle card, got %d", query, got)
+	for _, query := range []string{"type=file", "type=image", "type=document", "q=shot.png", "tag=release"} {
+		qRes := getItemsAPI(t, srv, c, query)
+		if len(qRes.Items) != 1 {
+			t.Fatalf("query %s: expected 1 bundle card, got %d", query, len(qRes.Items))
 		}
 	}
-	if got := strings.Count(do(srv, c, "GET", "/?type=media", nil, "").Body.String(), `class="card item`); got != 0 {
-		t.Fatalf("expected 0 cards in media filter, got %d", got)
+	if mediaRes := getItemsAPI(t, srv, c, "type=media"); len(mediaRes.Items) != 0 {
+		t.Fatalf("expected 0 cards in media filter, got %d", len(mediaRes.Items))
 	}
 
 	it, err := a.Store().Get(created.ID)
@@ -967,20 +1003,20 @@ func TestBundleCardLifecycle(t *testing.T) {
 	imgFID := strconv.FormatInt(it.Files[0].ID, 10)
 	txtFID := strconv.FormatInt(it.Files[1].ID, 10)
 
-	tw := do(srv, c, "GET", "/items/"+idStr+"/files/"+imgFID+"/thumb", nil, "")
+	tw := do(srv, c, "GET", "/api/items/"+idStr+"/files/"+imgFID+"/thumb", nil, "")
 	if tw.Code != 200 || tw.Header().Get("Content-Type") != "image/jpeg" || tw.Body.Len() == 0 {
 		t.Fatalf("bundle image thumb failed: %d %s", tw.Code, tw.Header().Get("Content-Type"))
 	}
-	pw := do(srv, c, "GET", "/items/"+idStr+"/files/"+txtFID+"/preview", nil, "")
+	pw := do(srv, c, "GET", "/api/items/"+idStr+"/files/"+txtFID+"/preview", nil, "")
 	if pw.Code != 200 || pw.Body.String() != string(txt1) {
 		t.Fatalf("bundle text preview failed: %d %q", pw.Code, pw.Body.String())
 	}
-	dw := do(srv, c, "GET", "/items/"+idStr+"/files/"+txtFID+"/download", nil, "")
+	dw := do(srv, c, "GET", "/api/items/"+idStr+"/files/"+txtFID+"/download", nil, "")
 	if dw.Code != 200 || !bytes.Equal(dw.Body.Bytes(), txt1) || !strings.Contains(dw.Header().Get("Content-Disposition"), "notes.txt") {
 		t.Fatalf("bundle single file download failed: %d", dw.Code)
 	}
 
-	zw := do(srv, c, "GET", "/items/"+idStr+"/download", nil, "")
+	zw := do(srv, c, "GET", "/api/items/"+idStr+"/download", nil, "")
 	if zw.Code != 200 || !strings.Contains(zw.Header().Get("Content-Disposition"), "Release Assets.zip") {
 		t.Fatalf("bundle zip download failed: %d %v", zw.Code, zw.Header())
 	}
@@ -1001,14 +1037,14 @@ func TestBundleCardLifecycle(t *testing.T) {
 		t.Fatalf("unexpected bundle zip entries: %v", len(zipContents))
 	}
 
-	ew := do(srv, c, "POST", "/items/"+idStr+"/edit",
+	ew := do(srv, c, "POST", "/api/items/"+idStr+"/edit",
 		[]byte(url.Values{"title": {"Updated Bundle"}, "tags": {"updated"}, "ttl": {"1h"}}.Encode()),
 		"application/x-www-form-urlencoded")
-	if ew.Code != 303 {
+	if ew.Code != 303 && ew.Code != 204 {
 		t.Fatalf("bundle edit failed: %d %s", ew.Code, ew.Body.String())
 	}
 
-	sw := do(srv, c, "POST", "/items/"+idStr+"/share",
+	sw := do(srv, c, "POST", "/api/items/"+idStr+"/share",
 		[]byte("ttl=1h&max_views=1"), "application/x-www-form-urlencoded")
 	if sw.Code != http.StatusCreated {
 		t.Fatalf("bundle share create failed: %d", sw.Code)
@@ -1017,16 +1053,16 @@ func TestBundleCardLifecycle(t *testing.T) {
 		Token string `json:"token"`
 	}
 	_ = json.Unmarshal(sw.Body.Bytes(), &shResp)
-	landing := do(srv, nil, "GET", "/s/"+shResp.Token, nil, "")
-	if landing.Code != 200 || !strings.Contains(landing.Body.String(), "3 files") {
-		t.Fatalf("bundle share landing failed: %d", landing.Code)
+	inspectW := do(srv, nil, "GET", "/api/shares/"+shResp.Token, nil, "")
+	if inspectW.Code != 200 || !strings.Contains(inspectW.Body.String(), `"shot.png"`) {
+		t.Fatalf("bundle share inspect failed: %d %s", inspectW.Code, inspectW.Body.String())
 	}
 	consumed := do(srv, nil, "POST", "/s/"+shResp.Token, nil, "")
 	if consumed.Code != 200 || consumed.Header().Get("Content-Type") != "application/zip" {
 		t.Fatalf("bundle share consume failed: %d %s", consumed.Code, consumed.Header().Get("Content-Type"))
 	}
 
-	if delW := do(srv, c, "POST", "/items/"+idStr+"/delete", nil, ""); delW.Code != 303 {
+	if delW := do(srv, c, "POST", "/api/items/"+idStr+"/delete", nil, ""); delW.Code != 303 && delW.Code != 204 {
 		t.Fatalf("bundle delete failed: %d", delW.Code)
 	}
 	blobs, _ := os.ReadDir(filepath.Join(dir, "blobs"))
@@ -1044,7 +1080,7 @@ func TestBundleCardLifecycle(t *testing.T) {
 			{"b.txt", []byte("burn-2")},
 		},
 	)
-	br := httptest.NewRequest("POST", "/items", bytes.NewReader(bb))
+	br := httptest.NewRequest("POST", "/api/items", bytes.NewReader(bb))
 	br.Header.Set("Content-Type", bct)
 	br.Header.Set("Origin", "http://example.com")
 	br.Header.Set("Accept", "application/json")
@@ -1057,14 +1093,14 @@ func TestBundleCardLifecycle(t *testing.T) {
 	_ = json.Unmarshal(bw.Body.Bytes(), &burnCreated)
 	burnIt, _ := a.Store().Get(burnCreated.ID)
 	burnIDStr := strconv.FormatInt(burnCreated.ID, 10)
-	if peek := do(srv, c, "GET", "/items/"+burnIDStr+"/files/"+strconv.FormatInt(burnIt.Files[0].ID, 10)+"/download", nil, ""); peek.Code != 404 {
+	if peek := do(srv, c, "GET", "/api/items/"+burnIDStr+"/files/"+strconv.FormatInt(burnIt.Files[0].ID, 10)+"/download", nil, ""); peek.Code != 404 {
 		t.Fatalf("burn bundle per-file peek should 404, got %d", peek.Code)
 	}
-	burnDL := do(srv, c, "GET", "/items/"+burnIDStr+"/download", nil, "")
+	burnDL := do(srv, c, "GET", "/api/items/"+burnIDStr+"/download", nil, "")
 	if burnDL.Code != 200 || burnDL.Header().Get("X-Stash-Burned") != "1" {
 		t.Fatalf("burn bundle download failed: %d", burnDL.Code)
 	}
-	if after := do(srv, c, "GET", "/items/"+burnIDStr+"/download", nil, ""); after.Code != 404 {
+	if after := do(srv, c, "GET", "/api/items/"+burnIDStr+"/download", nil, ""); after.Code != 404 {
 		t.Fatalf("expected 404 after burn download, got %d", after.Code)
 	}
 	blobs, _ = os.ReadDir(filepath.Join(dir, "blobs"))
@@ -1083,8 +1119,8 @@ func TestBundleCardLifecycle(t *testing.T) {
 	if pwShare := do(srv, c, "POST", "/share-target", pb.Bytes(), pm.FormDataContentType()); pwShare.Code != 303 {
 		t.Fatalf("pwa share-target failed: %d", pwShare.Code)
 	}
-	afterShareHTML := do(srv, c, "GET", "/", nil, "").Body.String()
-	if got := strings.Count(afterShareHTML, `class="card item`); got != 1 || !strings.Contains(afterShareHTML, `data-type="bundle"`) {
-		t.Fatalf("expected 1 bundle card from multi-file PWA share, got %d", got)
+	afterShare := getItemsAPI(t, srv, c, "")
+	if len(afterShare.Items) != 1 || afterShare.Items[0].Type != "bundle" {
+		t.Fatalf("expected 1 bundle card from multi-file PWA share, got %+v", afterShare.Items)
 	}
 }

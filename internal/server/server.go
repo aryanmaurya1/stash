@@ -1,11 +1,11 @@
-// Package server wires Stash's HTTP routes, security headers, HTML templates, and request handlers.
+// Package server wires Stash's HTTP routes, security headers, embedded Svelte SPA, and JSON API handlers.
 package server
 
 import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	"html/template"
+	stdhtml "html"
 	"io/fs"
 	"log"
 	"net/http"
@@ -14,61 +14,49 @@ import (
 
 	"github.com/yuin/goldmark"
 	"github.com/yuin/goldmark/extension"
-	"github.com/yuin/goldmark/renderer/html"
+	gmhtml "github.com/yuin/goldmark/renderer/html"
 
 	"stash/internal/auth"
 	"stash/internal/crypto"
-	"stash/internal/media"
-	"stash/internal/qr"
 	"stash/internal/store"
 )
 
 const (
 	defaultPageSize = 50
-	defaultCSP      = "default-src 'self'; img-src 'self' blob:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+	defaultCSP      = "default-src 'self'; img-src 'self' blob: data:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 	pdfPreviewCSP   = "default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'; object-src 'self'"
 )
 
 // App holds the wired dependencies for serving the Stash web application.
 type App struct {
-	store *store.Store
-	auth  *auth.Auth
-	webFS fs.FS
-	tpl   *template.Template
-	max   int64
+	store     *store.Store
+	auth      *auth.Auth
+	distFS    fs.FS
+	indexHTML []byte
+	shareHTML []byte
+	max       int64
 }
 
 // New constructs an App from an initialized Store, Auth manager, and embedded web filesystem.
 func New(st *store.Store, au *auth.Auth, webFS fs.FS, maxUpload int64) (*App, error) {
-	tpl, err := template.New("").Funcs(template.FuncMap{
-		"md":        renderMarkdown,
-		"size":      humanSize,
-		"ago":       ago,
-		"ttlLeft":   ttlLeft,
-		"ttlUrgent": ttlUrgent,
-		"joinTags":  func(tags []string) string { return strings.Join(tags, ", ") },
-		"hasSuffix": func(s, suf string) bool { return strings.HasSuffix(strings.ToLower(s), strings.ToLower(suf)) },
-		"mediaKind": media.Kind,
-		"hasImages": func(files []store.ItemFile) bool {
-			for _, f := range files {
-				if media.Kind(f.Filename) == "image" {
-					return true
-				}
-			}
-			return false
-		},
-		"qrFits": func(s string) bool { return len(s) <= qr.MaxBytes },
-		"stamp":  func(t time.Time) string { return t.Format("2006-01-02 15:04:05") },
-	}).ParseFS(webFS, "templates/*.html")
+	distFS, err := fs.Sub(webFS, "dist")
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("open embedded web/dist: %w", err)
 	}
+	indexHTML, err := fs.ReadFile(distFS, "index.html")
+	if err != nil {
+		return nil, fmt.Errorf("read embedded web/dist/index.html: %w", err)
+	}
+	// When index.html is served at /s/{token}, relative "./" asset links step up one level ("../").
+	shareHTML := bytes.ReplaceAll(indexHTML, []byte(`"./`), []byte(`"../`))
+
 	return &App{
-		store: st,
-		auth:  au,
-		webFS: webFS,
-		tpl:   tpl,
-		max:   maxUpload,
+		store:     st,
+		auth:      au,
+		distFS:    distFS,
+		indexHTML: indexHTML,
+		shareHTML: shareHTML,
+		max:       maxUpload,
 	}, nil
 }
 
@@ -105,26 +93,56 @@ func (a *App) Close() error { return a.store.Close() }
 // Routes builds the root http.Handler with all application routes and security headers.
 func (a *App) Routes() http.Handler {
 	mux := http.NewServeMux()
-	sub, _ := fs.Sub(a.webFS, "static")
-	mux.Handle("GET /static/", http.StripPrefix("/static/", http.FileServerFS(sub)))
-	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFileFS(w, r, sub, "icon.svg")
-	})
 
-	// Authentication
+	// Health & JSON authentication API (matches mmanager conventions)
+	mux.HandleFunc("GET /api/health", a.apiHealth)
+	mux.HandleFunc("GET /api/auth/me", a.apiAuthMe)
+	mux.HandleFunc("POST /api/auth/login", a.apiAuthLogin)
+	mux.HandleFunc("POST /api/auth/logout", a.apiAuthLogout)
+
+	// Form auth compatibility routes
 	mux.HandleFunc("GET /login", a.loginPage)
 	mux.HandleFunc("POST /login", a.loginPost)
 	mux.HandleFunc("POST /logout", a.auth.Require(a.auth.Logout))
 
-	// Public capability share routes
+	// Public capability share routes (SPA landing + JSON API + raw/file consume)
+	mux.HandleFunc("GET /api/shares/{token}", a.apiShareInspect)
+	mux.HandleFunc("POST /api/shares/{token}/consume", a.apiShareConsume)
 	mux.HandleFunc("GET /s/{token}", a.shareLanding)
 	mux.HandleFunc("POST /s/{token}", a.shareConsume)
 
 	// PWA Web Share Target
 	mux.HandleFunc("POST /share-target", a.auth.RequireShareTarget(a.pwaShareTarget))
 
-	// Authenticated workspace & item routes
-	mux.HandleFunc("GET /{$}", a.auth.Require(a.feed))
+	// JSON & Media API routes for Svelte SPA
+	mux.HandleFunc("GET /api/items", a.auth.RequireAPI(a.apiListItems))
+	mux.HandleFunc("POST /api/items", a.auth.RequireAPI(a.create))
+	mux.HandleFunc("POST /api/markdown", a.auth.RequireAPI(a.previewMarkdown))
+	mux.HandleFunc("GET /api/items/{id}/body", a.auth.RequireAPI(a.itemBody))
+	mux.HandleFunc("GET /api/items/{id}/download", a.auth.RequireAPI(a.download))
+	mux.HandleFunc("GET /api/items/{id}/preview", a.auth.RequireAPI(a.preview))
+	mux.HandleFunc("GET /api/items/{id}/thumb", a.auth.RequireAPI(a.thumb))
+	mux.HandleFunc("GET /api/items/{id}/zip", a.auth.RequireAPI(a.zipList))
+	mux.HandleFunc("GET /api/items/{id}/zip/entry", a.auth.RequireAPI(a.zipDownloadEntry))
+	mux.HandleFunc("GET /api/items/{id}/files/{fid}/download", a.auth.RequireAPI(a.bundleFileDownload))
+	mux.HandleFunc("GET /api/items/{id}/files/{fid}/preview", a.auth.RequireAPI(a.bundleFilePreview))
+	mux.HandleFunc("GET /api/items/{id}/files/{fid}/thumb", a.auth.RequireAPI(a.bundleFileThumb))
+	mux.HandleFunc("GET /api/items/{id}/files/{fid}/zip", a.auth.RequireAPI(a.bundleFileZipList))
+	mux.HandleFunc("GET /api/items/{id}/files/{fid}/zip/entry", a.auth.RequireAPI(a.bundleFileZipEntry))
+	mux.HandleFunc("GET /api/items/{id}/qr", a.auth.RequireAPI(a.itemQR))
+	mux.HandleFunc("POST /api/items/{id}/share", a.auth.RequireAPI(a.createShare))
+	mux.HandleFunc("POST /api/items/{id}/toggle-task", a.auth.RequireAPI(a.toggleTask))
+	mux.HandleFunc("POST /api/items/{id}/edit", a.auth.RequireAPI(a.edit))
+	mux.HandleFunc("POST /api/items/{id}/pin", a.auth.RequireAPI(a.pin))
+	mux.HandleFunc("POST /api/items/{id}/delete", a.auth.RequireAPI(a.delete))
+
+	mux.HandleFunc("GET /api/vault/status", a.auth.RequireAPI(a.vaultStatus))
+	mux.HandleFunc("POST /api/vault/sessions/revoke-others", a.auth.RequireAPI(a.revokeOtherSessions))
+	mux.HandleFunc("POST /api/vault/sessions/revoke", a.auth.RequireAPI(a.revokeSession))
+	mux.HandleFunc("POST /api/vault/shares/{id}/revoke", a.auth.RequireAPI(a.revokeShare))
+	mux.HandleFunc("GET /api/vault/backup", a.auth.RequireAPI(a.downloadBackup))
+
+	// Direct / legacy item & vault routes
 	mux.HandleFunc("POST /markdown", a.auth.Require(a.previewMarkdown))
 	mux.HandleFunc("POST /items", a.auth.Require(a.create))
 	mux.HandleFunc("GET /items/{id}/body", a.auth.Require(a.itemBody))
@@ -145,12 +163,17 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /items/{id}/pin", a.auth.Require(a.pin))
 	mux.HandleFunc("POST /items/{id}/delete", a.auth.Require(a.delete))
 
-	// Vault status, sessions, shares, and encrypted backup
 	mux.HandleFunc("GET /vault/status", a.auth.Require(a.vaultStatus))
 	mux.HandleFunc("POST /vault/sessions/revoke-others", a.auth.Require(a.revokeOtherSessions))
 	mux.HandleFunc("POST /vault/sessions/revoke", a.auth.Require(a.revokeSession))
 	mux.HandleFunc("POST /vault/shares/{id}/revoke", a.auth.Require(a.revokeShare))
 	mux.HandleFunc("GET /vault/backup", a.auth.Require(a.downloadBackup))
+
+	// Embedded Svelte SPA assets
+	mux.HandleFunc("GET /favicon.ico", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFileFS(w, r, a.distFS, "icon.svg")
+	})
+	mux.Handle("GET /", http.FileServerFS(a.distFS))
 
 	return secureHeaders(mux)
 }
@@ -183,45 +206,16 @@ func (a *App) baseURL(r *http.Request) string {
 
 var markdown = goldmark.New(
 	goldmark.WithExtensions(extension.GFM),
-	goldmark.WithRendererOptions(html.WithHardWraps()), // raw HTML is escaped, unsafe URLs are filtered
+	goldmark.WithRendererOptions(gmhtml.WithHardWraps()), // raw HTML is escaped, unsafe URLs are filtered
 )
 
-// renderMarkdown converts GFM note text to HTML. Raw HTML in the input is escaped by goldmark.
-func renderMarkdown(s string) template.HTML {
+// renderMarkdown converts GFM note text to safe HTML. Raw HTML in the input is escaped by goldmark.
+func renderMarkdown(s string) string {
 	var b bytes.Buffer
 	if err := markdown.Convert([]byte(s), &b); err != nil {
-		return template.HTML(template.HTMLEscapeString(s))
+		return stdhtml.EscapeString(s)
 	}
-	return template.HTML(b.String())
-}
-
-func humanSize(n int64) string {
-	const u = 1024
-	if n < u {
-		return fmt.Sprintf("%d B", n)
-	}
-	f, units := float64(n), []string{"KB", "MB", "GB", "TB"}
-	i := -1
-	for f >= u && i < len(units)-1 {
-		f /= u
-		i++
-	}
-	return fmt.Sprintf("%.1f %s", f, units[i])
-}
-
-func ago(t time.Time) string {
-	d := time.Since(t)
-	switch {
-	case d < time.Minute:
-		return "just now"
-	case d < time.Hour:
-		return fmt.Sprintf("%d min ago", int(d.Minutes()))
-	case d < 24*time.Hour:
-		return fmt.Sprintf("%d hr ago", int(d.Hours()))
-	case d < 30*24*time.Hour:
-		return fmt.Sprintf("%d d ago", int(d.Hours()/24))
-	}
-	return t.Format("2 Jan 2006")
+	return b.String()
 }
 
 func ttlLeft(t time.Time) string {
@@ -241,10 +235,6 @@ func ttlLeft(t time.Time) string {
 	default:
 		return fmt.Sprintf("%dd left", int(d.Hours()/24))
 	}
-}
-
-func ttlUrgent(t time.Time) bool {
-	return !t.IsZero() && time.Until(t) <= time.Hour
 }
 
 func parseTTLDuration(spec string) (time.Duration, bool) {

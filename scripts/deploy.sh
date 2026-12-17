@@ -109,6 +109,10 @@ cd "$REPO_ROOT"
 
 mkdir -p "$DIST_DIR"
 
+info "Typechecking and building Svelte frontend..."
+npm --prefix web run check
+npm --prefix web run build
+
 info "Building linux/amd64 binary..."
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o "$BIN_PATH" .
 

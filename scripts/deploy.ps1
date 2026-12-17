@@ -12,6 +12,17 @@ $BinPath = Join-Path $DistDir "stash-linux-amd64"
 
 New-Item -ItemType Directory -Force -Path $DistDir | Out-Null
 
+Write-Host "Typechecking and building Svelte frontend..." -ForegroundColor Cyan
+Push-Location $RepoRoot
+try {
+    npm --prefix web run check
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+    npm --prefix web run build
+    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+} finally {
+    Pop-Location
+}
+
 Write-Host "Building linux/amd64 binary..." -ForegroundColor Cyan
 $env:CGO_ENABLED = "0"
 $env:GOOS = "linux"

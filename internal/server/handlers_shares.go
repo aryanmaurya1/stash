@@ -50,6 +50,77 @@ func (a *App) createShare(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (a *App) apiShareInspect(w http.ResponseWriter, r *http.Request) {
+	tok := r.PathValue("token")
+	sh, it, err := a.store.InspectShare(tok)
+	if err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{
+			"expired": true,
+			"error":   "share link expired or invalid",
+		})
+		return
+	}
+	remaining := 0
+	if sh.MaxViews > 0 {
+		remaining = max(0, sh.MaxViews-sh.Views)
+	}
+	var files []apiBundleFile
+	if it.Type == store.TypeBundle && !it.BurnAfterRead {
+		files = toAPIBundleFiles(it.Files)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"expired":       false,
+		"token":         tok,
+		"type":          it.Type,
+		"title":         it.Title,
+		"filename":      it.Filename,
+		"size":          it.Size,
+		"files":         files,
+		"burnAfterRead": it.BurnAfterRead,
+		"expiresAt":     sh.ExpiresAt.UTC().Format(time.RFC3339),
+		"ttlLeft":       ttlLeft(sh.ExpiresAt),
+		"maxViews":      sh.MaxViews,
+		"views":         sh.Views,
+		"remaining":     remaining,
+	})
+}
+
+func (a *App) apiShareConsume(w http.ResponseWriter, r *http.Request) {
+	tok := r.PathValue("token")
+	sh, it, err := a.store.ConsumeShare(tok)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "share link expired or exhausted"})
+			return
+		}
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+		return
+	}
+	if it.Type == store.TypeFile || it.Type == store.TypeBundle {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "use POST /s/{token} for file downloads"})
+		return
+	}
+	if it.BurnAfterRead {
+		_ = a.store.Delete(it.ID)
+	}
+	remaining := 0
+	if sh.MaxViews > 0 {
+		remaining = max(0, sh.MaxViews-sh.Views)
+	}
+	var htmlOut string
+	if it.Type == store.TypeNote {
+		htmlOut = renderMarkdown(it.Body)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"type":      it.Type,
+		"title":     it.Title,
+		"body":      it.Body,
+		"html":      htmlOut,
+		"remaining": remaining,
+		"burned":    it.BurnAfterRead,
+	})
+}
+
 func (a *App) shareLanding(w http.ResponseWriter, r *http.Request) {
 	tok := r.PathValue("token")
 	if r.URL.Query().Get("qr") == "1" {
@@ -66,23 +137,11 @@ func (a *App) shareLanding(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write(svg)
 		return
 	}
-	sh, it, err := a.store.InspectShare(tok)
-	if err != nil {
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	if _, _, err := a.store.InspectShare(tok); err != nil {
 		w.WriteHeader(http.StatusNotFound)
-		_ = a.tpl.ExecuteTemplate(w, "share.html", map[string]any{"Expired": true})
-		return
 	}
-	remaining := 0
-	if sh.MaxViews > 0 {
-		remaining = max(0, sh.MaxViews-sh.Views)
-	}
-	_ = a.tpl.ExecuteTemplate(w, "share.html", map[string]any{
-		"Token":     tok,
-		"Share":     sh,
-		"Item":      it,
-		"Remaining": remaining,
-		"Revealed":  false,
-	})
+	_, _ = w.Write(a.shareHTML)
 }
 
 func (a *App) shareConsume(w http.ResponseWriter, r *http.Request) {
@@ -90,8 +149,9 @@ func (a *App) shareConsume(w http.ResponseWriter, r *http.Request) {
 	sh, it, err := a.store.ConsumeShare(tok)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.WriteHeader(http.StatusNotFound)
-			_ = a.tpl.ExecuteTemplate(w, "share.html", map[string]any{"Expired": true})
+			_, _ = w.Write(a.shareHTML)
 			return
 		}
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -140,11 +200,11 @@ func (a *App) shareConsume(w http.ResponseWriter, r *http.Request) {
 	if sh.MaxViews > 0 {
 		remaining = max(0, sh.MaxViews-sh.Views)
 	}
-	_ = a.tpl.ExecuteTemplate(w, "share.html", map[string]any{
-		"Token":     tok,
-		"Share":     sh,
-		"Item":      it,
-		"Remaining": remaining,
-		"Revealed":  true,
+	writeJSON(w, http.StatusOK, map[string]any{
+		"type":      it.Type,
+		"title":     it.Title,
+		"body":      it.Body,
+		"remaining": remaining,
+		"burned":    it.BurnAfterRead,
 	})
 }

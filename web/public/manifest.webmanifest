@@ -1,27 +1,27 @@
 {
-  "name": "Stash — Encrypted Vault",
-  "short_name": "Stash",
+  "name": "stash",
+  "short_name": "stash",
   "description": "Self-hosted personal encrypted vault for snippets, notes, secrets, and files.",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
-  "background_color": "#090a0d",
-  "theme_color": "#090a0d",
+  "background_color": "#0f1117",
+  "theme_color": "#0f1117",
   "icons": [
     {
-      "src": "/static/icon.svg",
+      "src": "./icon.svg",
       "sizes": "any",
       "type": "image/svg+xml",
       "purpose": "any"
     },
     {
-      "src": "/static/icon.png",
+      "src": "./icon.png",
       "sizes": "512x512",
       "type": "image/png",
       "purpose": "any maskable"
     }
   ],
   "share_target": {
-    "action": "/share-target",
+    "action": "share-target",
     "method": "POST",
     "enctype": "multipart/form-data",
     "params": {

@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -166,6 +167,11 @@ func (a *Auth) matchOriginURL(raw string, r *http.Request) bool {
 	return strings.EqualFold(u.Scheme, wantScheme)
 }
 
+// SameOrigin reports whether r is a safe read or a same-origin mutation.
+func (a *Auth) SameOrigin(r *http.Request) bool {
+	return a.sameOrigin(r)
+}
+
 func (a *Auth) sameOrigin(r *http.Request) bool {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
 		return true
@@ -232,31 +238,45 @@ func (a *Auth) fail(ip string) {
 	a.fails[ip] = append(a.fails[ip], now)
 }
 
-// Login verifies credentials, enforces per-IP rate limiting, persists a session, and sets the cookie.
-func (a *Auth) Login(w http.ResponseWriter, r *http.Request, render func(msg string)) {
+// RequireAPI wraps a JSON API handler, requiring a valid session cookie and rejecting cross-origin mutations.
+func (a *Auth) RequireAPI(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !a.LoggedIn(r) {
+			writeAuthJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
+			return
+		}
+		if !a.sameOrigin(r) {
+			writeAuthJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+			return
+		}
+		next(w, r)
+	}
+}
+
+func writeAuthJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// Authenticate verifies credentials, enforces per-IP rate limiting, persists a session, and sets the session cookie.
+func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, username, password string) (int, string) {
 	if !a.sameOrigin(r) {
-		http.Error(w, "forbidden", http.StatusForbidden)
-		return
+		return http.StatusForbidden, "forbidden"
 	}
 	ip := a.clientIP(r)
 	if a.throttled(ip) {
-		w.WriteHeader(http.StatusTooManyRequests)
-		render("Too many attempts. Try again later.")
-		return
+		return http.StatusTooManyRequests, "Too many attempts. Try again later."
 	}
-	u, p := r.FormValue("username"), r.FormValue("password")
-	okPw := crypto.VerifyPassword(p, a.pwHash)
-	okUser := subtle.ConstantTimeCompare([]byte(u), []byte(a.user)) == 1
+	okPw := crypto.VerifyPassword(password, a.pwHash)
+	okUser := subtle.ConstantTimeCompare([]byte(username), []byte(a.user)) == 1
 	if !okPw || !okUser {
 		a.fail(ip)
-		w.WriteHeader(http.StatusUnauthorized)
-		render("Invalid username or password.")
-		return
+		return http.StatusUnauthorized, "Invalid username or password."
 	}
 	tok, err := newSessionToken()
 	if err != nil {
-		http.Error(w, "internal error", http.StatusInternalServerError)
-		return
+		return http.StatusInternalServerError, "internal error"
 	}
 	exp := time.Now().Add(sessionTTL)
 	if a.sessions != nil {
@@ -269,19 +289,36 @@ func (a *Auth) Login(w http.ResponseWriter, r *http.Request, render func(msg str
 			serr = a.sessions.CreateSession(idHash, a.user, exp)
 		}
 		if serr != nil {
-			http.Error(w, "internal error", http.StatusInternalServerError)
-			return
+			return http.StatusInternalServerError, "internal error"
 		}
 	}
 	a.setCookie(w, r, tok, exp, int(sessionTTL.Seconds()))
-	http.Redirect(w, r, "/", http.StatusSeeOther)
+	return http.StatusOK, ""
 }
 
-// Logout revokes the server-side session, expires the cookie, and redirects to /login.
-func (a *Auth) Logout(w http.ResponseWriter, r *http.Request) {
+// ClearSession revokes the server-side session and expires the session cookie without redirecting.
+func (a *Auth) ClearSession(w http.ResponseWriter, r *http.Request) {
 	if c, err := r.Cookie(CookieName); err == nil && c.Value != "" && a.sessions != nil {
 		_ = a.sessions.DeleteSession(a.hashToken(c.Value))
 	}
 	a.setCookie(w, r, "", time.Unix(0, 0), -1)
-	http.Redirect(w, r, "/login", http.StatusSeeOther)
+}
+// Login verifies form credentials, sets the session cookie, and redirects to /.
+func (a *Auth) Login(w http.ResponseWriter, r *http.Request, onFail func(status int, msg string)) {
+	status, msg := a.Authenticate(w, r, r.FormValue("username"), r.FormValue("password"))
+	if status != http.StatusOK {
+		if status == http.StatusForbidden || status == http.StatusInternalServerError {
+			http.Error(w, msg, status)
+			return
+		}
+		onFail(status, msg)
+		return
+	}
+	http.Redirect(w, r, "/", http.StatusSeeOther)
+}
+
+// Logout revokes the server-side session, expires the cookie, and redirects to /.
+func (a *Auth) Logout(w http.ResponseWriter, r *http.Request) {
+	a.ClearSession(w, r)
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }

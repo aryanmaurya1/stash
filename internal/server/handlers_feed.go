@@ -1,27 +1,171 @@
 package server
 
 import (
+	"encoding/json"
 	"io"
 	"log"
 	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
+	"time"
 
+	"stash/internal/media"
+	"stash/internal/qr"
 	"stash/internal/store"
 )
 
-func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
-	if a.auth.LoggedIn(r) {
-		http.Redirect(w, r, "/", http.StatusSeeOther)
+type apiBundleFile struct {
+	ID        int64  `json:"id"`
+	Ord       int    `json:"ord"`
+	Filename  string `json:"filename"`
+	Size      int64  `json:"size"`
+	MediaKind string `json:"mediaKind"`
+	IsZip     bool   `json:"isZip"`
+}
+
+type apiVaultItem struct {
+	ID            int64           `json:"id"`
+	Type          string          `json:"type"`
+	Title         string          `json:"title"`
+	Filename      string          `json:"filename"`
+	Size          int64           `json:"size"`
+	Body          string          `json:"body,omitempty"`
+	HTML          string          `json:"html,omitempty"`
+	MediaKind     string          `json:"mediaKind"`
+	IsZip         bool            `json:"isZip"`
+	Files         []apiBundleFile `json:"files,omitempty"`
+	CreatedAt     string          `json:"createdAt"`
+	UpdatedAt     string          `json:"updatedAt"`
+	ExpiresAt     string          `json:"expiresAt,omitempty"`
+	BurnAfterRead bool            `json:"burnAfterRead"`
+	Tags          []string        `json:"tags"`
+	Pinned        bool            `json:"pinned"`
+	QRFits        bool            `json:"qrFits"`
+}
+
+func toAPIBundleFiles(files []store.ItemFile) []apiBundleFile {
+	if len(files) == 0 {
+		return nil
+	}
+	out := make([]apiBundleFile, len(files))
+	for i, f := range files {
+		out[i] = apiBundleFile{
+			ID:        f.ID,
+			Ord:       f.Ord,
+			Filename:  f.Filename,
+			Size:      f.Size,
+			MediaKind: media.Kind(f.Filename),
+			IsZip:     strings.HasSuffix(strings.ToLower(f.Filename), ".zip"),
+		}
+	}
+	return out
+}
+
+func toAPIVaultItem(it *store.Item) apiVaultItem {
+	tags := it.Tags
+	if tags == nil {
+		tags = []string{}
+	}
+	out := apiVaultItem{
+		ID:            it.ID,
+		Type:          it.Type,
+		Title:         it.Title,
+		Filename:      it.Filename,
+		Size:          it.Size,
+		MediaKind:     media.Kind(it.Filename),
+		IsZip:         strings.HasSuffix(strings.ToLower(it.Filename), ".zip"),
+		Files:         toAPIBundleFiles(it.Files),
+		CreatedAt:     it.CreatedAt.UTC().Format(time.RFC3339),
+		UpdatedAt:     it.UpdatedAt.UTC().Format(time.RFC3339),
+		BurnAfterRead: it.BurnAfterRead,
+		Tags:          tags,
+		Pinned:        it.Pinned,
+	}
+	if !it.ExpiresAt.IsZero() {
+		out.ExpiresAt = it.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if !it.BurnAfterRead {
+		switch it.Type {
+		case store.TypeSnippet:
+			out.Body = it.Body
+			out.QRFits = len(it.Body) <= qr.MaxBytes
+		case store.TypeNote:
+			out.Body = it.Body
+			out.HTML = renderMarkdown(it.Body)
+			out.QRFits = len(it.Body) <= qr.MaxBytes
+		case store.TypeSecret:
+			// Never include secret plaintext in list responses; fetched on demand via /body.
+			out.QRFits = len(it.Body) <= qr.MaxBytes
+		}
+	}
+	return out
+}
+
+func (a *App) apiHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+}
+
+func (a *App) authSessionPayload() map[string]any {
+	return map[string]any{
+		"authenticated":  true,
+		"username":       a.auth.User(),
+		"maxUploadBytes": a.max,
+		"maxUploadMB":    max(1, a.max>>20),
+	}
+}
+
+func (a *App) apiAuthMe(w http.ResponseWriter, r *http.Request) {
+	if !a.auth.LoggedIn(r) {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized"})
 		return
 	}
-	_ = a.tpl.ExecuteTemplate(w, "login.html", map[string]any{})
+	if curHash := a.auth.CurrentSessionHash(r); curHash != "" {
+		a.store.UpdateSessionLabel(curHash, a.auth.SessionLabel(r))
+	}
+	writeJSON(w, http.StatusOK, a.authSessionPayload())
+}
+
+func (a *App) apiAuthLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	ct := r.Header.Get("Content-Type")
+	if strings.Contains(ct, "application/json") {
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096)).Decode(&req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
+	} else {
+		req.Username = r.FormValue("username")
+		req.Password = r.FormValue("password")
+	}
+
+	status, msg := a.auth.Authenticate(w, r, req.Username, req.Password)
+	if status != http.StatusOK {
+		writeJSON(w, status, map[string]string{"error": msg})
+		return
+	}
+	writeJSON(w, http.StatusOK, a.authSessionPayload())
+}
+
+func (a *App) apiAuthLogout(w http.ResponseWriter, r *http.Request) {
+	if !a.auth.SameOrigin(r) {
+		writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden"})
+		return
+	}
+	a.auth.ClearSession(w, r)
+	writeJSON(w, http.StatusOK, map[string]bool{"authenticated": false})
+}
+
+func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
+	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
 func (a *App) loginPost(w http.ResponseWriter, r *http.Request) {
-	a.auth.Login(w, r, func(msg string) {
-		_ = a.tpl.ExecuteTemplate(w, "login.html", map[string]any{"Error": msg})
+	a.auth.Login(w, r, func(status int, msg string) {
+		writeJSON(w, status, map[string]string{"error": msg})
 	})
 }
 
@@ -34,35 +178,12 @@ func normalizeSort(s string) string {
 	}
 }
 
-func (a *App) feed(w http.ResponseWriter, r *http.Request) {
+func (a *App) apiListItems(w http.ResponseWriter, r *http.Request) {
 	qQuery := r.URL.Query()
 	typ := qQuery.Get("type")
 	q := qQuery.Get("q")
 	tag := strings.ToLower(strings.TrimLeft(strings.TrimSpace(qQuery.Get("tag")), "#"))
 	sortBy := normalizeSort(qQuery.Get("sort"))
-	partial := qQuery.Get("partial")
-
-	if partial == "tabs" {
-		tc := a.store.FilteredTypeCounts(q, tag)
-		data := map[string]any{
-			"Type": typ, "All": tc.All, "Snippets": tc.Snippets, "Notes": tc.Notes,
-			"Images": tc.Images, "Documents": tc.Documents, "Media": tc.Media, "Archives": tc.Archives,
-			"Files": tc.Files, "Secrets": tc.Secrets,
-		}
-		if err := a.tpl.ExecuteTemplate(w, "tabs", data); err != nil {
-			log.Println("render tabs:", err)
-		}
-		return
-	}
-
-	if partial == "tags" {
-		tags, _ := a.store.AllTags()
-		data := map[string]any{"Tags": tags, "ActiveTag": tag}
-		if err := a.tpl.ExecuteTemplate(w, "tags", data); err != nil {
-			log.Println("render tags:", err)
-		}
-		return
-	}
 
 	page := 1
 	if p, err := strconv.Atoi(qQuery.Get("page")); err == nil && p > 1 {
@@ -75,39 +196,28 @@ func (a *App) feed(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		log.Println("list:", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
 		return
 	}
+
+	apiItems := make([]apiVaultItem, len(items))
+	for i, it := range items {
+		apiItems[i] = toAPIVaultItem(it)
+	}
+
 	tc := a.store.FilteredTypeCounts(q, tag)
 	tags, _ := a.store.AllTags()
+	if tags == nil {
+		tags = []store.TagCount{}
+	}
 
-	// Optional PWA GET share prefill
-	sharedTitle := store.TruncateRunes(strings.TrimSpace(qQuery.Get("shared_title")), 200)
-	var sharedParts []string
-	if st := strings.TrimSpace(qQuery.Get("shared_text")); st != "" {
-		sharedParts = append(sharedParts, st)
-	}
-	if su := strings.TrimSpace(qQuery.Get("shared_url")); su != "" {
-		sharedParts = append(sharedParts, su)
-	}
-	sharedBody := strings.Join(sharedParts, "\n")
-
-	data := map[string]any{
-		"Items": items, "Type": typ, "Q": q, "ActiveTag": tag, "Tags": tags, "Sort": sortBy,
-		"User": a.auth.User(), "MaxBytes": a.max, "MaxMB": max(1, a.max>>20),
-		"All": tc.All, "Snippets": tc.Snippets, "Notes": tc.Notes,
-		"Images": tc.Images, "Documents": tc.Documents, "Media": tc.Media, "Archives": tc.Archives,
-		"Files": tc.Files, "Secrets": tc.Secrets,
-		"Page": page, "PrevPage": page - 1, "NextPage": page + 1, "HasMore": hasMore,
-		"SharedTitle": sharedTitle, "SharedBody": sharedBody,
-	}
-	name := "index.html"
-	if partial == "1" {
-		name = "feed"
-	}
-	if err := a.tpl.ExecuteTemplate(w, name, data); err != nil {
-		log.Println("render:", err)
-	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"items":   apiItems,
+		"counts":  tc,
+		"tags":    tags,
+		"page":    page,
+		"hasMore": hasMore,
+	})
 }
 
 func (a *App) previewMarkdown(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +227,7 @@ func (a *App) previewMarkdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, string(renderMarkdown(r.FormValue("body"))))
+	_, _ = io.WriteString(w, renderMarkdown(r.FormValue("body")))
 }
 
 func (a *App) pwaShareTarget(w http.ResponseWriter, r *http.Request) {
