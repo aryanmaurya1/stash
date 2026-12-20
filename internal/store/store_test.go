@@ -105,7 +105,7 @@ func TestLegacyMigration(t *testing.T) {
 	}
 }
 
-func TestCreateShareRedditStyleToken(t *testing.T) {
+func TestCreateShareTokenFormat(t *testing.T) {
 	dir := t.TempDir()
 	encKey, _ := crypto.DeriveKeys("0123456789abcdef-share-test")
 	st, err := New(dir, encKey)
@@ -119,7 +119,7 @@ func TestCreateShareRedditStyleToken(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	re := regexp.MustCompile(`^[A-Z][a-z]+-[A-Z][a-z]+-\d{4}$`)
+	re := regexp.MustCompile(`^[a-z]{3}-[a-z]{3}-[a-z]{3}$`)
 	seen := make(map[string]bool)
 	for i := 0; i < 20; i++ {
 		tok, sh, err := st.CreateShare(itemID, time.Hour, 2)
@@ -127,7 +127,7 @@ func TestCreateShareRedditStyleToken(t *testing.T) {
 			t.Fatalf("CreateShare %d: %v", i, err)
 		}
 		if !re.MatchString(tok) {
-			t.Fatalf("share token %q does not match Reddit-style Adjective-Noun-1234 format", tok)
+			t.Fatalf("share token %q does not match aaa-bbb-ccc format", tok)
 		}
 		if seen[tok] {
 			t.Fatalf("duplicate share token %q", tok)

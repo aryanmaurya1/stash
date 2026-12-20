@@ -5,81 +5,31 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"fmt"
 	"math/big"
 	"strings"
 	"time"
 )
 
-var shareAdjectives = []string{
-	"Aggressive", "Anxious", "Awkward", "Baffled", "Bamboozled", "Bizarre",
-	"Blessed", "Bouncy", "Burnt", "Caffeinated", "Chaotic", "Cheeky",
-	"Chonky", "Clumsy", "Confused", "Cosmic", "Cranky", "Crispy",
-	"Crunchy", "Cursed", "Dapper", "Defiant", "Delirious", "Dizzy",
-	"Dramatic", "Dripping", "Dubious", "Eccentric", "Existential", "Fancy",
-	"Feral", "Fermented", "Flabbergasted", "Floppy", "Fluffy", "Frantic",
-	"Frosty", "Furious", "Giggling", "Glitchy", "Goofy", "Greasy",
-	"Grumpy", "Hangry", "Haunted", "Hyper", "Illegal", "Impulsive",
-	"Indecisive", "Infamous", "Jittery", "Jolly", "Judgmental", "Lopsided",
-	"Loud", "Lukewarm", "Majestic", "Melancholy", "Menacing", "Mighty",
-	"Mischievous", "Moist", "Moody", "Mysterious", "Nervous", "Noisy",
-	"Oblivious", "Ominous", "Outrageous", "Overcooked", "Panicked", "Paranoid",
-	"Peculiar", "Petty", "Philosophical", "Plump", "Pompous", "Possessed",
-	"Reckless", "Reluctant", "Rowdy", "Salty", "Sarcastic", "Sassy",
-	"Saucy", "Scandalous", "Scrappy", "Shady", "Shaky", "Sheepish",
-	"Sketchy", "Sleepy", "Slippery", "Smug", "Sneaky", "Soggy",
-	"Spicy", "Spooky", "Squishy", "Stubborn", "Suspicious", "Tactical",
-	"Tipsy", "Toasty", "Trembling", "Turbo", "Unhinged", "Unruly",
-	"Unstable", "Vague", "Velvet", "Wacky", "Wholesome", "Wiggly",
-	"Wobbly", "Zesty",
-}
-
-var shareNouns = []string{
-	"Alpaca", "Anchovy", "Armadillo", "Avocado", "Badger", "Bagel",
-	"Banana", "Biscuit", "Blobfish", "Bologna", "Broccoli", "Burrito",
-	"Cabbage", "Cactus", "Capybara", "Catfish", "Cheesecake", "Chicken",
-	"Chinchilla", "Churro", "Clam", "Coconut", "Cornbread", "Crab",
-	"Croissant", "Crouton", "Cupcake", "Dingo", "Donut", "Duckling",
-	"Dumpling", "Eel", "Eggplant", "Emu", "Ferret", "Flamingo",
-	"Frog", "Gargoyle", "Gecko", "Gherkin", "Gnome", "Goblin",
-	"Goose", "Gremlin", "Hamster", "Hedgehog", "Hippo", "Hotdog",
-	"Iguana", "Jellybean", "Kazoo", "Kebab", "Kiwi", "Koala",
-	"Kumquat", "Llama", "Lobster", "Macaroni", "Manatee", "Meatball",
-	"Meerkat", "Moose", "Muffin", "Mushroom", "Nacho", "Narwhal",
-	"Noodle", "Nugget", "Octopus", "Omelette", "Opossum", "Otter",
-	"Pancake", "Panda", "Parrot", "Pastrami", "Peanut", "Pelican",
-	"Penguin", "Pickle", "Pigeon", "Pineapple", "Platypus", "Pomegranate",
-	"Potato", "Prawn", "Pretzel", "Pudding", "Puffin", "Pumpkin",
-	"Quokka", "Raccoon", "Radish", "Ravioli", "Rutabaga", "Salami",
-	"Sardine", "Sasquatch", "Sausage", "Scone", "Shrimp", "Sloth",
-	"Snail", "Spatula", "Squid", "Squirrel", "Taco", "Toaster",
-	"Tofu", "Tomato", "Tortilla", "Tuba", "Turnip", "Turtle",
-	"Waffle", "Walrus", "Weasel", "Wombat", "Yak", "Zucchini",
-}
-
-func randIndex(n int) (int, error) {
-	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
-	if err != nil {
-		return 0, err
-	}
-	return int(v.Int64()), nil
-}
-
-// generateShareToken returns a Reddit-style funny username slug (e.g. "Soggy-Waffle-4829").
+// generateShareToken returns a lowercase 3x3-letter slug (e.g. "kqz-mnp-xvb").
 func generateShareToken() (string, error) {
-	ai, err := randIndex(len(shareAdjectives))
-	if err != nil {
-		return "", err
+	var buf [11]byte
+	twentySix := big.NewInt(26)
+	pos := 0
+	for group := range 3 {
+		if group > 0 {
+			buf[pos] = '-'
+			pos++
+		}
+		for range 3 {
+			v, err := rand.Int(rand.Reader, twentySix)
+			if err != nil {
+				return "", err
+			}
+			buf[pos] = 'a' + byte(v.Int64())
+			pos++
+		}
 	}
-	ni, err := randIndex(len(shareNouns))
-	if err != nil {
-		return "", err
-	}
-	num, err := randIndex(9000)
-	if err != nil {
-		return "", err
-	}
-	return fmt.Sprintf("%s-%s-%04d", shareAdjectives[ai], shareNouns[ni], 1000+num), nil
+	return string(buf[:]), nil
 }
 
 func hashShareToken(raw string) string {
