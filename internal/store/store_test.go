@@ -3,8 +3,10 @@ package store
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
+	"time"
 	"unicode/utf8"
 
 	"stash/internal/crypto"
@@ -100,5 +102,41 @@ func TestLegacyMigration(t *testing.T) {
 	nt, nf, err := st.MigrateLegacy(legacyKey)
 	if err != nil || nt != 0 || nf != 0 {
 		t.Fatalf("expected idempotent 0/0 migration, got %d/%d err=%v", nt, nf, err)
+	}
+}
+
+func TestCreateShareRedditStyleToken(t *testing.T) {
+	dir := t.TempDir()
+	encKey, _ := crypto.DeriveKeys("0123456789abcdef-share-test")
+	st, err := New(dir, encKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	itemID, err := st.AddText(TypeSnippet, "Share Test", "hello world")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	re := regexp.MustCompile(`^[A-Z][a-z]+-[A-Z][a-z]+-\d{4}$`)
+	seen := make(map[string]bool)
+	for i := 0; i < 20; i++ {
+		tok, sh, err := st.CreateShare(itemID, time.Hour, 2)
+		if err != nil {
+			t.Fatalf("CreateShare %d: %v", i, err)
+		}
+		if !re.MatchString(tok) {
+			t.Fatalf("share token %q does not match Reddit-style Adjective-Noun-1234 format", tok)
+		}
+		if seen[tok] {
+			t.Fatalf("duplicate share token %q", tok)
+		}
+		seen[tok] = true
+
+		gotSh, gotIt, err := st.InspectShare(tok)
+		if err != nil || gotSh.ID != sh.ID || gotIt.ID != itemID {
+			t.Fatalf("InspectShare(%q): err=%v sh=%+v it=%+v", tok, err, gotSh, gotIt)
+		}
 	}
 }

@@ -4,10 +4,83 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
-	"encoding/base64"
 	"encoding/hex"
+	"fmt"
+	"math/big"
+	"strings"
 	"time"
 )
+
+var shareAdjectives = []string{
+	"Aggressive", "Anxious", "Awkward", "Baffled", "Bamboozled", "Bizarre",
+	"Blessed", "Bouncy", "Burnt", "Caffeinated", "Chaotic", "Cheeky",
+	"Chonky", "Clumsy", "Confused", "Cosmic", "Cranky", "Crispy",
+	"Crunchy", "Cursed", "Dapper", "Defiant", "Delirious", "Dizzy",
+	"Dramatic", "Dripping", "Dubious", "Eccentric", "Existential", "Fancy",
+	"Feral", "Fermented", "Flabbergasted", "Floppy", "Fluffy", "Frantic",
+	"Frosty", "Furious", "Giggling", "Glitchy", "Goofy", "Greasy",
+	"Grumpy", "Hangry", "Haunted", "Hyper", "Illegal", "Impulsive",
+	"Indecisive", "Infamous", "Jittery", "Jolly", "Judgmental", "Lopsided",
+	"Loud", "Lukewarm", "Majestic", "Melancholy", "Menacing", "Mighty",
+	"Mischievous", "Moist", "Moody", "Mysterious", "Nervous", "Noisy",
+	"Oblivious", "Ominous", "Outrageous", "Overcooked", "Panicked", "Paranoid",
+	"Peculiar", "Petty", "Philosophical", "Plump", "Pompous", "Possessed",
+	"Reckless", "Reluctant", "Rowdy", "Salty", "Sarcastic", "Sassy",
+	"Saucy", "Scandalous", "Scrappy", "Shady", "Shaky", "Sheepish",
+	"Sketchy", "Sleepy", "Slippery", "Smug", "Sneaky", "Soggy",
+	"Spicy", "Spooky", "Squishy", "Stubborn", "Suspicious", "Tactical",
+	"Tipsy", "Toasty", "Trembling", "Turbo", "Unhinged", "Unruly",
+	"Unstable", "Vague", "Velvet", "Wacky", "Wholesome", "Wiggly",
+	"Wobbly", "Zesty",
+}
+
+var shareNouns = []string{
+	"Alpaca", "Anchovy", "Armadillo", "Avocado", "Badger", "Bagel",
+	"Banana", "Biscuit", "Blobfish", "Bologna", "Broccoli", "Burrito",
+	"Cabbage", "Cactus", "Capybara", "Catfish", "Cheesecake", "Chicken",
+	"Chinchilla", "Churro", "Clam", "Coconut", "Cornbread", "Crab",
+	"Croissant", "Crouton", "Cupcake", "Dingo", "Donut", "Duckling",
+	"Dumpling", "Eel", "Eggplant", "Emu", "Ferret", "Flamingo",
+	"Frog", "Gargoyle", "Gecko", "Gherkin", "Gnome", "Goblin",
+	"Goose", "Gremlin", "Hamster", "Hedgehog", "Hippo", "Hotdog",
+	"Iguana", "Jellybean", "Kazoo", "Kebab", "Kiwi", "Koala",
+	"Kumquat", "Llama", "Lobster", "Macaroni", "Manatee", "Meatball",
+	"Meerkat", "Moose", "Muffin", "Mushroom", "Nacho", "Narwhal",
+	"Noodle", "Nugget", "Octopus", "Omelette", "Opossum", "Otter",
+	"Pancake", "Panda", "Parrot", "Pastrami", "Peanut", "Pelican",
+	"Penguin", "Pickle", "Pigeon", "Pineapple", "Platypus", "Pomegranate",
+	"Potato", "Prawn", "Pretzel", "Pudding", "Puffin", "Pumpkin",
+	"Quokka", "Raccoon", "Radish", "Ravioli", "Rutabaga", "Salami",
+	"Sardine", "Sasquatch", "Sausage", "Scone", "Shrimp", "Sloth",
+	"Snail", "Spatula", "Squid", "Squirrel", "Taco", "Toaster",
+	"Tofu", "Tomato", "Tortilla", "Tuba", "Turnip", "Turtle",
+	"Waffle", "Walrus", "Weasel", "Wombat", "Yak", "Zucchini",
+}
+
+func randIndex(n int) (int, error) {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		return 0, err
+	}
+	return int(v.Int64()), nil
+}
+
+// generateShareToken returns a Reddit-style funny username slug (e.g. "Soggy-Waffle-4829").
+func generateShareToken() (string, error) {
+	ai, err := randIndex(len(shareAdjectives))
+	if err != nil {
+		return "", err
+	}
+	ni, err := randIndex(len(shareNouns))
+	if err != nil {
+		return "", err
+	}
+	num, err := randIndex(9000)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%s-%s-%04d", shareAdjectives[ai], shareNouns[ni], 1000+num), nil
+}
 
 func hashShareToken(raw string) string {
 	sum := sha256.Sum256([]byte("stash-share:" + raw))
@@ -35,14 +108,23 @@ func (s *Store) CreateShare(itemID int64, ttl time.Duration, maxViews int) (stri
 		maxViews = 0
 	}
 
-	b := make([]byte, 24)
-	if _, err := rand.Read(b); err != nil {
-		return "", nil, err
+	var tok string
+	var res sql.Result
+	for range 10 {
+		tok, err = generateShareToken()
+		if err != nil {
+			return "", nil, err
+		}
+		th := hashShareToken(tok)
+		res, err = s.db.Exec(`INSERT INTO shares(token_hash, item_id, expires_at, max_views, views, created_at) VALUES(?,?,?,?,0,?)`,
+			th, it.ID, exp.Unix(), maxViews, now.Unix())
+		if err == nil {
+			break
+		}
+		if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			return "", nil, err
+		}
 	}
-	tok := base64.RawURLEncoding.EncodeToString(b)
-	th := hashShareToken(tok)
-	res, err := s.db.Exec(`INSERT INTO shares(token_hash, item_id, expires_at, max_views, views, created_at) VALUES(?,?,?,?,0,?)`,
-		th, it.ID, exp.Unix(), maxViews, now.Unix())
 	if err != nil {
 		return "", nil, err
 	}
