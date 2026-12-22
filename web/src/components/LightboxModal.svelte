@@ -128,6 +128,7 @@
     z-index: 70;
     display: flex;
     flex-direction: column;
+    overscroll-behavior: contain;
   }
   .lb-bar {
     display: flex;
@@ -165,6 +166,7 @@
     align-items: center;
     justify-content: center;
     overflow: auto;
+    overscroll-behavior: contain;
     padding: 12px;
   }
   .lb-stage.zoomed {

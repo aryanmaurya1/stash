@@ -92,6 +92,61 @@
 
   let secretInterval: ReturnType<typeof setInterval> | null = null;
 
+  function getColumnCount(): number {
+    if (typeof window === 'undefined') return 1;
+    if (window.innerWidth >= 1024) return 3;
+    if (window.innerWidth >= 640) return 2;
+    return 1;
+  }
+
+  let columnCount = $state(getColumnCount());
+
+  function estimateCardHeight(it: VaultItem): number {
+    let h = 132;
+    if (it.tags?.length) h += 28;
+    if (it.burnAfterRead) return h + 68;
+    if (it.type === 'secret') return h + 52;
+    if (it.type === 'file') {
+      if (it.mediaKind === 'image') return h + 178;
+      if (it.mediaKind === 'video') return h + 210;
+      if (it.mediaKind === 'audio') return h + 54;
+      if (it.mediaKind === 'pdf' || it.mediaKind === 'text' || it.isZip) return h + 38;
+      return h;
+    }
+    if (it.type === 'bundle') {
+      const imgs = bundleImages(it).length;
+      const others = bundleOtherFiles(it).length;
+      if (imgs > 0) h += Math.min(330, Math.ceil(imgs / 3) * 110);
+      if (others > 0) h += Math.min(185, others * 44) + (imgs > 0 ? 8 : 0);
+      return h;
+    }
+    const text = it.body || '';
+    const lineCount = text ? text.split('\n').length : 1;
+    const wrappedLines = Math.max(lineCount, Math.ceil(text.length / 44));
+    h += Math.min(175, 24 + wrappedLines * 21);
+    if (isLongContent(it)) h += 34;
+    return h;
+  }
+
+  const masonryColumns = $derived.by(() => {
+    const count = Math.max(1, columnCount);
+    const cols: VaultItem[][] = Array.from({ length: count }, () => []);
+    if (count === 1) {
+      cols[0] = items;
+      return cols;
+    }
+    const heights = new Array<number>(count).fill(0);
+    for (const it of items) {
+      let best = 0;
+      for (let i = 1; i < count; i++) {
+        if (heights[i] < heights[best]) best = i;
+      }
+      cols[best].push(it);
+      heights[best] += estimateCardHeight(it) + 14;
+    }
+    return cols;
+  });
+
   function maskAllSecrets() {
     const next: typeof revealedSecrets = {};
     for (const [k, val] of Object.entries(revealedSecrets)) {
@@ -128,9 +183,20 @@
     };
     document.addEventListener('visibilitychange', onVis);
 
+    const mqSm = window.matchMedia('(min-width: 640px)');
+    const mqLg = window.matchMedia('(min-width: 1024px)');
+    const syncColumns = () => {
+      columnCount = mqLg.matches ? 3 : mqSm.matches ? 2 : 1;
+    };
+    syncColumns();
+    mqSm.addEventListener('change', syncColumns);
+    mqLg.addEventListener('change', syncColumns);
+
     return () => {
       if (secretInterval) clearInterval(secretInterval);
       document.removeEventListener('visibilitychange', onVis);
+      mqSm.removeEventListener('change', syncColumns);
+      mqLg.removeEventListener('change', syncColumns);
     };
   });
 
@@ -433,6 +499,10 @@
     return (it.files || []).filter((f) => f.mediaKind === 'image');
   }
 
+  function bundleOtherFiles(it: VaultItem): BundleFile[] {
+    return (it.files || []).filter((f) => f.mediaKind !== 'image');
+  }
+
   function itemInfoSummary(it: VaultItem): string {
     if (it.type === 'bundle') {
       return `${it.files?.length || 0} files · ${formatSize(it.size)}`;
@@ -701,6 +771,7 @@
     {/if}
   {:else if it.type === 'bundle'}
     {@const imgs = bundleImages(it)}
+    {@const otherFiles = bundleOtherFiles(it)}
     {#if imgs.length > 0}
       <div class="bundle-gallery">
         {#each imgs as img (img.id)}
@@ -710,6 +781,7 @@
             class="gallery-item"
             onclick={() => openImageInLightbox(bPrev)}
             aria-label={`Preview ${img.filename}`}
+            title={`${img.filename} · ${formatSize(img.size)}`}
           >
             <img src={bundleFileThumbUrl(it.id, img.id)} alt={img.filename} loading="lazy" decoding="async" />
             <span class="gallery-cap mono">{img.filename}</span>
@@ -717,52 +789,52 @@
         {/each}
       </div>
     {/if}
-    <ul class="bundle-files">
-      {#each it.files || [] as bf (bf.id)}
-        {@const bfKey = `bf:${it.id}:${bf.id}`}
-        {@const bfPrevUrl = bundleFilePreviewUrl(it.id, bf.id)}
-        <li>
-          <div class="bf-row">
-            <span class="bf-name">{bf.filename}</span>
-            <div class="bf-acts">
-              <span class="mono muted-txt">{formatSize(bf.size)}</span>
-              {#if bf.mediaKind === 'text'}
-                <button
-                  type="button"
-                  class="icon-btn"
-                  class:copied={copiedKey === bfKey}
-                  disabled={busyKey === bfKey}
-                  onclick={() => handleCopyPreviewUrl(bfKey, bfPrevUrl)}
-                  aria-label={`Copy ${bf.filename}`}
-                  title={copiedKey === bfKey ? 'Copied!' : `Copy ${bf.filename}`}
+    {#if otherFiles.length > 0}
+      <ul class="bundle-files">
+        {#each otherFiles as bf (bf.id)}
+          {@const bfKey = `bf:${it.id}:${bf.id}`}
+          {@const bfPrevUrl = bundleFilePreviewUrl(it.id, bf.id)}
+          <li>
+            <div class="bf-row">
+              <span class="bf-name">{bf.filename}</span>
+              <div class="bf-acts">
+                <span class="mono muted-txt">{formatSize(bf.size)}</span>
+                {#if bf.mediaKind === 'text'}
+                  <button
+                    type="button"
+                    class="icon-btn"
+                    class:copied={copiedKey === bfKey}
+                    disabled={busyKey === bfKey}
+                    onclick={() => handleCopyPreviewUrl(bfKey, bfPrevUrl)}
+                    aria-label={`Copy ${bf.filename}`}
+                    title={copiedKey === bfKey ? 'Copied!' : `Copy ${bf.filename}`}
+                  >
+                    {#if copiedKey === bfKey}
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                        <polyline points="20 6 9 17 4 12" />
+                      </svg>
+                    {:else}
+                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
+                        <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                      </svg>
+                    {/if}
+                  </button>
+                {/if}
+                <a
+                  class="btn-link bf-dl"
+                  href={bundleFileDownloadUrl(it.id, bf.id)}
+                  title={`Download ${bf.filename}`}
+                  aria-label={`Download ${bf.filename}`}
                 >
-                  {#if copiedKey === bfKey}
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                      <polyline points="20 6 9 17 4 12" />
-                    </svg>
-                  {:else}
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                      <rect x="9" y="9" width="13" height="13" rx="2" ry="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
-                  {/if}
-                </button>
-              {/if}
-              <a
-                class="btn-link bf-dl"
-                href={bundleFileDownloadUrl(it.id, bf.id)}
-                title={`Download ${bf.filename}`}
-                aria-label={`Download ${bf.filename}`}
-              >
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-                  <polyline points="7 10 12 15 17 10" />
-                  <line x1="12" y1="15" x2="12" y2="3" />
-                </svg>
-              </a>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+                    <polyline points="7 10 12 15 17 10" />
+                    <line x1="12" y1="15" x2="12" y2="3" />
+                  </svg>
+                </a>
+              </div>
             </div>
-          </div>
-          {#if bf.mediaKind !== 'image'}
             {@render expandablePreview(
               bfKey,
               bf.mediaKind,
@@ -773,10 +845,10 @@
               (name) => bundleFileZipEntryUrl(it.id, bf.id, name),
               false
             )}
-          {/if}
-        </li>
-      {/each}
-    </ul>
+          </li>
+        {/each}
+      </ul>
+    {/if}
   {/if}
 {/snippet}
 
@@ -997,38 +1069,42 @@
 {/snippet}
 
 {#if viewMode === 'grid'}
-  <div class="cards-grid">
-    {#each items as it (it.id)}
-      <article
-        class={`item-card type-${it.type}`}
-        class:pinned={it.pinned}
-        class:burn={it.burnAfterRead}
-      >
-        <div class="card-head">
-          <div class="card-top-meta">
-            <div class="badges-wrap">
-              {@render badgesBlock(it)}
+  <div class="cards-masonry" style={`--masonry-cols: ${columnCount}`}>
+    {#each masonryColumns as col, colIdx (colIdx)}
+      <div class="masonry-col">
+        {#each col as it (it.id)}
+          <article
+            class={`item-card type-${it.type}`}
+            class:pinned={it.pinned}
+            class:burn={it.burnAfterRead}
+          >
+            <div class="card-head">
+              <div class="card-top-meta">
+                <div class="badges-wrap">
+                  {@render badgesBlock(it)}
+                </div>
+                <span
+                  class="time-meta mono"
+                  title={`Created ${new Date(it.createdAt).toLocaleString()}`}
+                >
+                  {formatAgo(it.createdAt)}{it.updatedAt > it.createdAt ? ' · edited' : ''}
+                </span>
+              </div>
+              <h3 class="item-title" title={itemHeading(it)}>{itemHeading(it)}</h3>
             </div>
-            <span
-              class="time-meta mono"
-              title={`Created ${new Date(it.createdAt).toLocaleString()}`}
-            >
-              {formatAgo(it.createdAt)}{it.updatedAt > it.createdAt ? ' · edited' : ''}
-            </span>
-          </div>
-          <h3 class="item-title" title={itemHeading(it)}>{itemHeading(it)}</h3>
-        </div>
 
-        {@render tagsBlock(it)}
+            {@render tagsBlock(it)}
 
-        <div class="card-body">
-          {@render bodyBlock(it)}
-        </div>
+            <div class="card-body">
+              {@render bodyBlock(it)}
+            </div>
 
-        <div class="card-actions">
-          {@render actionButtons(it, false)}
-        </div>
-      </article>
+            <div class="card-actions">
+              {@render actionButtons(it, false)}
+            </div>
+          </article>
+        {/each}
+      </div>
     {/each}
   </div>
 {:else}
@@ -1155,12 +1231,18 @@
 {/if}
 
 <style>
-  /* Responsive Card Grid: 1 col mobile -> 2 col tablet -> 3 col desktop (3x3) */
-  .cards-grid {
+  /* Responsive Balanced Masonry: 1 col mobile -> 2 col tablet -> 3 col desktop */
+  .cards-masonry {
     display: grid;
-    grid-template-columns: minmax(0, 1fr);
+    grid-template-columns: repeat(var(--masonry-cols, 1), minmax(0, 1fr));
     gap: 14px;
-    align-items: stretch;
+    align-items: start;
+  }
+  .masonry-col {
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
   }
   /* Shared semantic accent per item type (used by cards and table rows) */
   .type-snippet {
@@ -1183,7 +1265,6 @@
   .item-card {
     --card-glow: color-mix(in srgb, var(--type-accent, var(--blue)) 12%, transparent);
     min-width: 0;
-    height: 100%;
     background:
       radial-gradient(130% 90% at 0% 0%, var(--card-glow) 0%, transparent 60%),
       linear-gradient(
@@ -1272,11 +1353,13 @@
     color: #fff;
   }
   .card-body {
-    flex: 1;
     min-width: 0;
     display: flex;
     flex-direction: column;
     gap: 8px;
+  }
+  .card-body:empty {
+    display: none;
   }
   .collapsible.clamped {
     max-height: 175px;
@@ -1437,6 +1520,8 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
     gap: 6px;
+    max-height: 330px;
+    overflow-y: auto;
   }
   .gallery-item {
     padding: 0;
@@ -1703,17 +1788,8 @@
   }
 
   @media (min-width: 640px) {
-    .cards-grid {
-      grid-template-columns: repeat(2, minmax(0, 1fr));
-    }
     .item-card {
       padding: 16px;
-    }
-  }
-
-  @media (min-width: 1024px) {
-    .cards-grid {
-      grid-template-columns: repeat(3, minmax(0, 1fr));
     }
   }
 </style>

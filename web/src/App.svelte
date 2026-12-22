@@ -89,6 +89,45 @@
   let shareTarget = $state<VaultItem | null>(null);
   let vaultModalOpen = $state(false);
   let lightboxState = $state<{ images: LightboxImage[]; index: number } | null>(null);
+  let headerMenuOpen = $state(false);
+  let headerMenuWrapEl = $state<HTMLDivElement | null>(null);
+
+  const anyDialogOpen = $derived(
+    !publicShareToken &&
+      Boolean(
+        (composerOpen && authenticatedUser) ||
+          deleteTarget ||
+          burnConfirm ||
+          editTarget ||
+          qrTarget ||
+          shareTarget ||
+          vaultModalOpen ||
+          lightboxState
+      )
+  );
+
+  $effect(() => {
+    if (!anyDialogOpen) return;
+    const html = document.documentElement;
+    const body = document.body;
+    const scrollbarWidth = window.innerWidth - html.clientWidth;
+    const prevHtmlOverflow = html.style.overflow;
+    const prevBodyOverflow = body.style.overflow;
+    const prevBodyPaddingRight = body.style.paddingRight;
+
+    html.style.overflow = 'hidden';
+    body.style.overflow = 'hidden';
+    if (scrollbarWidth > 0) {
+      const currentPadding = parseFloat(getComputedStyle(body).paddingRight) || 0;
+      body.style.paddingRight = `${currentPadding + scrollbarWidth}px`;
+    }
+
+    return () => {
+      html.style.overflow = prevHtmlOverflow;
+      body.style.overflow = prevBodyOverflow;
+      body.style.paddingRight = prevBodyPaddingRight;
+    };
+  });
 
   let globalDragging = $state(false);
   let dragDepth = 0;
@@ -142,6 +181,7 @@
     vaultModalOpen = false;
     lightboxState = null;
     composerOpen = false;
+    headerMenuOpen = false;
   }
 
   function syncUrlState() {
@@ -350,6 +390,11 @@
 </script>
 
 <svelte:window
+  onclick={(e) => {
+    if (headerMenuOpen && headerMenuWrapEl && !headerMenuWrapEl.contains(e.target as Node)) {
+      headerMenuOpen = false;
+    }
+  }}
   ondragenter={(e) => {
     if (!authenticatedUser || publicShareToken || !hasFilesDrag(e)) return;
     dragDepth++;
@@ -407,6 +452,10 @@
         composerOpen = false;
         return;
       }
+      if (headerMenuOpen) {
+        headerMenuOpen = false;
+        return;
+      }
     }
 
     if (!authenticatedUser || publicShareToken) return;
@@ -455,7 +504,7 @@
       {#if authenticatedUser}
         <button
           type="button"
-          class="btn-primary new-btn"
+          class="btn-primary new-btn desktop-only"
           onclick={() => (composerOpen = true)}
           aria-label="New vault entry"
           title="New entry (N)"
@@ -467,18 +516,7 @@
           <span>New</span>
         </button>
 
-        <button
-          type="button"
-          class="icon-btn"
-          onclick={loadItems}
-          aria-label="Refresh items"
-          title="Refresh"
-        >
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
-            <polyline points="21 3 21 9 15 9" />
-          </svg>
-        </button>
+        <span class="header-divider desktop-only" aria-hidden="true"></span>
 
         <div class="view-toggle" role="group" aria-label="View mode">
           <button
@@ -513,6 +551,40 @@
         <button
           type="button"
           class="icon-btn"
+          onclick={loadItems}
+          aria-label="Refresh items"
+          title="Refresh"
+        >
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+            <polyline points="21 3 21 9 15 9" />
+          </svg>
+        </button>
+
+        <span class="header-divider desktop-only" aria-hidden="true"></span>
+
+        <button
+          type="button"
+          class="icon-btn desktop-only"
+          onclick={toggleTheme}
+          aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+          title={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+        >
+          {#if theme === 'light'}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          {/if}
+        </button>
+
+        <button
+          type="button"
+          class="icon-btn desktop-only"
           onclick={() => (vaultModalOpen = true)}
           aria-label="Vault status and settings"
           title="Vault status & backup"
@@ -522,36 +594,120 @@
             <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
           </svg>
         </button>
-      {/if}
 
-      <button
-        type="button"
-        class="icon-btn"
-        onclick={toggleTheme}
-        aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-        title={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
-      >
-        {#if theme === 'light'}
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-          </svg>
-        {:else}
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <circle cx="12" cy="12" r="4" />
-            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-          </svg>
-        {/if}
-      </button>
-
-      {#if authenticatedUser}
-        <span class="user-badge mono">{authenticatedUser}</span>
-        <button type="button" class="logout-btn" onclick={handleLogout} aria-label="Logout" title="Logout">
+        <button
+          type="button"
+          class="logout-btn btn-danger-outline desktop-only"
+          onclick={handleLogout}
+          aria-label="Logout"
+          title="Logout"
+        >
           <svg class="logout-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
             <polyline points="16 17 21 12 16 7" />
             <line x1="21" y1="12" x2="9" y2="12" />
           </svg>
-          <span class="logout-label">Logout</span>
+          <span>Logout</span>
+        </button>
+
+        <div class="mobile-menu-wrap" bind:this={headerMenuWrapEl}>
+          <button
+            type="button"
+            class="icon-btn"
+            class:active={headerMenuOpen}
+            onclick={() => (headerMenuOpen = !headerMenuOpen)}
+            aria-label="More options"
+            aria-haspopup="menu"
+            aria-expanded={headerMenuOpen}
+            title="Menu"
+          >
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="5" r="1.2" fill="currentColor" />
+              <circle cx="12" cy="12" r="1.2" fill="currentColor" />
+              <circle cx="12" cy="19" r="1.2" fill="currentColor" />
+            </svg>
+          </button>
+
+          {#if headerMenuOpen}
+            <div class="mobile-menu" role="menu">
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitem"
+                onclick={() => {
+                  headerMenuOpen = false;
+                  vaultModalOpen = true;
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="3" />
+                  <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+                </svg>
+                <span>Vault &amp; Security</span>
+              </button>
+
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitem"
+                onclick={() => {
+                  headerMenuOpen = false;
+                  toggleTheme();
+                }}
+              >
+                {#if theme === 'light'}
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                  </svg>
+                  <span>Dark mode</span>
+                {:else}
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <circle cx="12" cy="12" r="4" />
+                    <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                  </svg>
+                  <span>Light mode</span>
+                {/if}
+              </button>
+
+              <div class="menu-sep" role="separator"></div>
+
+              <button
+                type="button"
+                class="menu-item danger"
+                role="menuitem"
+                onclick={() => {
+                  headerMenuOpen = false;
+                  handleLogout();
+                }}
+              >
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
+                  <polyline points="16 17 21 12 16 7" />
+                  <line x1="21" y1="12" x2="9" y2="12" />
+                </svg>
+                <span>Logout</span>
+              </button>
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <button
+          type="button"
+          class="icon-btn"
+          onclick={toggleTheme}
+          aria-label={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+          title={theme === 'light' ? 'Switch to dark theme' : 'Switch to light theme'}
+        >
+          {#if theme === 'light'}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          {:else}
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+          {/if}
         </button>
       {/if}
     </div>
@@ -973,8 +1129,18 @@
     align-items: center;
     gap: 6px;
   }
+  .desktop-only {
+    display: none;
+  }
+  .header-divider {
+    width: 1px;
+    height: 20px;
+    background: var(--border);
+    margin: 0 2px;
+    flex-shrink: 0;
+  }
   .new-btn {
-    padding: 6px 10px;
+    padding: 6px 11px;
   }
   .new-btn svg {
     width: 14px;
@@ -1004,21 +1170,64 @@
     background: var(--blue);
     color: #fff;
   }
-  .user-badge {
-    display: none;
-    color: var(--muted);
-    padding: 0 4px;
-  }
   .logout-btn {
-    padding: 7px;
+    padding: 6px 10px;
   }
   .logout-ico {
+    width: 15px;
+    height: 15px;
+    display: block;
+    flex-shrink: 0;
+  }
+  .mobile-menu-wrap {
+    position: relative;
+  }
+  .mobile-menu {
+    position: absolute;
+    top: calc(100% + 6px);
+    right: 0;
+    min-width: 184px;
+    background: var(--surface);
+    border: 1px solid var(--card-border);
+    border-radius: 8px;
+    padding: 6px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+    z-index: 40;
+  }
+  .menu-item {
+    width: 100%;
+    justify-content: flex-start;
+    gap: 10px;
+    border: none;
+    background: transparent;
+    padding: 8px 10px;
+    min-height: 36px;
+    font-size: 13px;
+    color: var(--text);
+    border-radius: 6px;
+  }
+  .menu-item:hover:not(:disabled) {
+    background: var(--btn-bg);
+  }
+  .menu-item svg {
     width: 16px;
     height: 16px;
-    display: block;
+    flex-shrink: 0;
+    color: var(--muted);
   }
-  .logout-label {
-    display: none;
+  .menu-item.danger {
+    color: var(--red);
+  }
+  .menu-item.danger svg {
+    color: var(--red);
+  }
+  .menu-sep {
+    height: 1px;
+    background: var(--border);
+    margin: 4px 2px;
   }
 
   .app-main {
@@ -1290,30 +1499,24 @@
     white-space: nowrap;
   }
 
-  @media (min-width: 520px) {
-    .enc-badge {
-      display: inline-flex;
-    }
-    .logout-btn {
-      padding: 7px 10px;
-    }
-    .logout-ico {
-      display: none;
-    }
-    .logout-label {
-      display: inline;
-    }
-  }
-
   @media (min-width: 640px) {
     .app-header {
       padding: 14px 24px;
     }
+    .enc-badge {
+      display: inline-flex;
+    }
     .header-controls {
       gap: 8px;
     }
-    .user-badge {
-      display: inline;
+    .desktop-only {
+      display: inline-flex;
+    }
+    .header-divider.desktop-only {
+      display: block;
+    }
+    .mobile-menu-wrap {
+      display: none;
     }
     .app-main {
       padding: 20px 24px 48px;
