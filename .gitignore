@@ -8,3 +8,4 @@ stash-linux-amd64
 deploy.local.ps1
 web/node_modules/
 web/dist/
+*:Zone.Identifier
