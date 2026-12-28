@@ -1,5 +1,5 @@
 // Package auth manages Stash authentication, revocable server-side session cookies,
-// per-IP login rate limiting, fail-closed CSRF validation, and trusted proxy headers.
+// per-client rate limiting of logins and share links, fail-closed CSRF validation, and trusted proxy headers.
 package auth
 
 import (
@@ -23,11 +23,16 @@ const (
 	// CookieName is the HTTP cookie storing the opaque session token.
 	CookieName = "stash_session"
 	// MaxFailCount is the maximum failed login attempts per IP within failWindow before throttling.
-	MaxFailCount  = 10
-	sessionTTL    = 7 * 24 * time.Hour
-	failWindow    = 15 * time.Minute
-	maxTrackedIPs = 10000
+	MaxFailCount = 10
+	// MaxShareMissCount is the maximum unknown share tokens one client may try within failWindow.
+	MaxShareMissCount = 60
+	sessionTTL        = 7 * 24 * time.Hour
+	failWindow        = 15 * time.Minute
+	maxTrackedIPs     = 10000
 )
+
+// TooManyAttempts is the message returned to rate-limited clients.
+const TooManyAttempts = "Too many attempts. Try again later."
 
 // SessionStore persists and validates hashed session tokens.
 type SessionStore interface {
@@ -48,8 +53,9 @@ type Auth struct {
 	macKey         []byte
 	sessions       SessionStore
 	trustedProxies []netip.Prefix
-	mu             sync.Mutex
-	fails          map[string][]time.Time
+	logins         *limiter
+	shareMisses    *limiter
+	proxyWarn      sync.Once
 }
 
 // New creates an Auth manager for a single user with the given PBKDF2 password hash and HMAC key.
@@ -60,7 +66,8 @@ func New(user, pwHash string, macKey []byte, sessions SessionStore, trustedProxy
 		macKey:         macKey,
 		sessions:       sessions,
 		trustedProxies: parseTrustedProxies(trustedProxySpec),
-		fails:          map[string][]time.Time{},
+		logins:         newLimiter(MaxFailCount, failWindow),
+		shareMisses:    newLimiter(MaxShareMissCount, failWindow),
 	}
 }
 
@@ -188,54 +195,12 @@ func (a *Auth) sameOrigin(r *http.Request) bool {
 	return false
 }
 
-func (a *Auth) pruneLocked(cut time.Time) {
-	for ip, times := range a.fails {
-		var keep []time.Time
-		for _, t := range times {
-			if t.After(cut) {
-				keep = append(keep, t)
-			}
-		}
-		if len(keep) == 0 {
-			delete(a.fails, ip)
-		} else {
-			a.fails[ip] = keep
-		}
-	}
-}
-
-func (a *Auth) throttled(ip string) bool {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	cut := time.Now().Add(-failWindow)
-	var keep []time.Time
-	for _, t := range a.fails[ip] {
-		if t.After(cut) {
-			keep = append(keep, t)
-		}
-	}
-	if len(keep) == 0 {
-		delete(a.fails, ip)
-		return false
-	}
-	a.fails[ip] = keep
-	return len(keep) >= MaxFailCount
-}
-
-func (a *Auth) fail(ip string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	now := time.Now()
-	if len(a.fails) >= maxTrackedIPs {
-		a.pruneLocked(now.Add(-failWindow))
-		if len(a.fails) >= maxTrackedIPs {
-			for k := range a.fails {
-				delete(a.fails, k)
-				break
-			}
-		}
-	}
-	a.fails[ip] = append(a.fails[ip], now)
+// ReserveShareLookup counts a share token lookup against the caller's allowance and reports whether it
+// may proceed. Call found once the token turns out to exist, so only wrong guesses use up the allowance.
+func (a *Auth) ReserveShareLookup(r *http.Request) (found func(), ok bool) {
+	key := limiterKey(a.clientIP(r))
+	slot, ok := a.shareMisses.reserve(key)
+	return func() { a.shareMisses.refund(key, slot) }, ok
 }
 
 // RequireAPI wraps a JSON API handler, requiring a valid session cookie and rejecting cross-origin mutations.
@@ -265,15 +230,18 @@ func (a *Auth) Authenticate(w http.ResponseWriter, r *http.Request, username, pa
 		return http.StatusForbidden, "forbidden"
 	}
 	ip := a.clientIP(r)
-	if a.throttled(ip) {
-		return http.StatusTooManyRequests, "Too many attempts. Try again later."
+	// Count the attempt before the slow password check so parallel guesses cannot race the limit.
+	key := limiterKey(ip)
+	slot, ok := a.logins.reserve(key)
+	if !ok {
+		return http.StatusTooManyRequests, TooManyAttempts
 	}
 	okPw := crypto.VerifyPassword(password, a.pwHash)
 	okUser := subtle.ConstantTimeCompare([]byte(username), []byte(a.user)) == 1
 	if !okPw || !okUser {
-		a.fail(ip)
 		return http.StatusUnauthorized, "Invalid username or password."
 	}
+	a.logins.refund(key, slot)
 	tok, err := newSessionToken()
 	if err != nil {
 		return http.StatusInternalServerError, "internal error"
@@ -303,6 +271,7 @@ func (a *Auth) ClearSession(w http.ResponseWriter, r *http.Request) {
 	}
 	a.setCookie(w, r, "", time.Unix(0, 0), -1)
 }
+
 // Login verifies form credentials, sets the session cookie, and redirects to /.
 func (a *Auth) Login(w http.ResponseWriter, r *http.Request, onFail func(status int, msg string)) {
 	status, msg := a.Authenticate(w, r, r.FormValue("username"), r.FormValue("password"))

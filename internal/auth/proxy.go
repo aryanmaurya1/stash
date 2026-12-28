@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"log"
 	"net"
 	"net/http"
 	"net/netip"
@@ -86,9 +87,25 @@ func (a *Auth) clientIP(r *http.Request) string {
 		}
 	}
 	if ok {
+		a.warnUntrustedProxy(r, addr)
 		return addr.String()
 	}
 	return r.RemoteAddr
+}
+
+// warnUntrustedProxy logs once when a peer on a private network sends forwarding headers but is not
+// trusted. That is the signature of a missing STASH_TRUSTED_PROXY entry (typically Docker), which makes
+// every visitor share one rate limit and drops the Secure cookie flag.
+func (a *Auth) warnUntrustedProxy(r *http.Request, peer netip.Addr) {
+	if len(a.trustedProxies) == 0 || a.ipInTrusted(peer) || !(peer.IsPrivate() || peer.IsLoopback()) {
+		return
+	}
+	if r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("X-Forwarded-Proto") == "" && r.Header.Get("Forwarded") == "" {
+		return
+	}
+	a.proxyWarn.Do(func() {
+		log.Printf("ignoring forwarding headers from untrusted proxy %s; if this is your reverse proxy, add it to STASH_TRUSTED_PROXY", peer)
+	})
 }
 
 func parseRFC7239For(hdr string, isTrusted func(netip.Addr) bool) (netip.Addr, bool) {
