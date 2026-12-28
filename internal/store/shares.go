@@ -1,40 +1,67 @@
 package store
 
 import (
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
-	"math/big"
 	"strings"
 	"time"
 )
 
-// generateShareToken returns a lowercase 3x3-letter slug (e.g. "kqz-mnp-xvb").
-func generateShareToken() (string, error) {
-	var buf [11]byte
-	twentySix := big.NewInt(26)
-	pos := 0
-	for group := range 3 {
-		if group > 0 {
-			buf[pos] = '-'
-			pos++
-		}
-		for range 3 {
-			v, err := rand.Int(rand.Reader, twentySix)
-			if err != nil {
-				return "", err
-			}
-			buf[pos] = 'a' + byte(v.Int64())
-			pos++
-		}
-	}
-	return string(buf[:]), nil
+// shareHashPrefix marks token hashes keyed with the install's share key. Rows without it predate
+// keyed hashing and are upgraded by rekeyShareHashes.
+const shareHashPrefix = "h1:"
+
+// generateShareToken returns a random 26-character lowercase token (at least 128 bits).
+func generateShareToken() string {
+	return strings.ToLower(rand.Text())
 }
 
-func hashShareToken(raw string) string {
+func shareDigest(raw string) string {
 	sum := sha256.Sum256([]byte("stash-share:" + raw))
 	return hex.EncodeToString(sum[:])
+}
+
+// keyShareDigest binds a token digest to this install, so a copied database or backup cannot be
+// used to test token guesses without STASH_SECRET.
+func (s *Store) keyShareDigest(digest string) string {
+	m := hmac.New(sha256.New, s.shareKey)
+	m.Write([]byte(digest))
+	return shareHashPrefix + hex.EncodeToString(m.Sum(nil))
+}
+
+func (s *Store) hashShareToken(raw string) string {
+	return s.keyShareDigest(shareDigest(raw))
+}
+
+// rekeyShareHashes upgrades unkeyed token hashes in place. Existing links keep working.
+func (s *Store) rekeyShareHashes() error {
+	rows, err := s.db.Query(`SELECT id, token_hash FROM shares WHERE token_hash NOT LIKE ?`, shareHashPrefix+"%")
+	if err != nil {
+		return err
+	}
+	old := map[int64]string{}
+	for rows.Next() {
+		var id int64
+		var digest string
+		if err := rows.Scan(&id, &digest); err != nil {
+			rows.Close()
+			return err
+		}
+		old[id] = digest
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for id, digest := range old {
+		if _, err := s.db.Exec(`UPDATE shares SET token_hash=? WHERE id=?`, s.keyShareDigest(digest), id); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // CreateShare mints a scoped capability share link for itemID with TTL and max view limit.
@@ -58,23 +85,9 @@ func (s *Store) CreateShare(itemID int64, ttl time.Duration, maxViews int) (stri
 		maxViews = 0
 	}
 
-	var tok string
-	var res sql.Result
-	for range 10 {
-		tok, err = generateShareToken()
-		if err != nil {
-			return "", nil, err
-		}
-		th := hashShareToken(tok)
-		res, err = s.db.Exec(`INSERT INTO shares(token_hash, item_id, expires_at, max_views, views, created_at) VALUES(?,?,?,?,0,?)`,
-			th, it.ID, exp.Unix(), maxViews, now.Unix())
-		if err == nil {
-			break
-		}
-		if !strings.Contains(err.Error(), "UNIQUE constraint failed") {
-			return "", nil, err
-		}
-	}
+	tok := generateShareToken()
+	res, err := s.db.Exec(`INSERT INTO shares(token_hash, item_id, expires_at, max_views, views, created_at) VALUES(?,?,?,?,0,?)`,
+		s.hashShareToken(tok), it.ID, exp.Unix(), maxViews, now.Unix())
 	if err != nil {
 		return "", nil, err
 	}
@@ -98,7 +111,7 @@ func (s *Store) CreateShare(itemID int64, ttl time.Duration, maxViews int) (stri
 // InspectShare checks a share token without incrementing view counters (safe against link-preview bots).
 func (s *Store) InspectShare(rawToken string) (*Share, *Item, error) {
 	_, _ = s.PurgeExpired()
-	th := hashShareToken(rawToken)
+	th := s.hashShareToken(rawToken)
 	var sh Share
 	var expTS, createdTS int64
 	err := s.db.QueryRow(`SELECT id, item_id, expires_at, max_views, views, created_at FROM shares WHERE token_hash=?`, th).

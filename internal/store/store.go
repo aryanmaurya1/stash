@@ -24,6 +24,7 @@ type Store struct {
 	blobDir   string
 	dbPath    string
 	key       []byte
+	shareKey  []byte
 	stopOnce  sync.Once
 	stopPurge chan struct{}
 }
@@ -135,7 +136,12 @@ func New(dataDir string, key []byte) (*Store, error) {
 		blobDir:   blobDir,
 		dbPath:    dbPath,
 		key:       key,
+		shareKey:  crypto.DeriveSubkey(key, "stash-share-v1"),
 		stopPurge: make(chan struct{}),
+	}
+	if err := st.rekeyShareHashes(); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("upgrade share links: %w", err)
 	}
 	_, _ = st.PurgeExpired()
 	go st.purgeLoop()

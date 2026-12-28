@@ -88,6 +88,15 @@ func OpenWithAAD(key, data, aad []byte) ([]byte, error) {
 	return g.Open(nil, data[:g.NonceSize()], data[g.NonceSize():], aad)
 }
 
+// DeriveSubkey derives an independent 32-byte key for one purpose from an existing 32-byte key.
+func DeriveSubkey(key []byte, purpose string) []byte {
+	k, err := hkdf.Expand(sha256.New, key, purpose, 32)
+	if err != nil {
+		panic("hkdf " + purpose + ": " + err.Error())
+	}
+	return k
+}
+
 // HashPassword hashes pw with randomly salted PBKDF2-SHA256 and returns "pbkdf2$iter$salt$hash" (base64).
 func HashPassword(pw string) (string, error) {
 	salt := make([]byte, 16)

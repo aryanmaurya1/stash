@@ -119,7 +119,7 @@ func TestCreateShareTokenFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	re := regexp.MustCompile(`^[a-z]{3}-[a-z]{3}-[a-z]{3}$`)
+	re := regexp.MustCompile(`^[a-z2-7]{26}$`)
 	seen := make(map[string]bool)
 	for i := 0; i < 20; i++ {
 		tok, sh, err := st.CreateShare(itemID, time.Hour, 2)
@@ -127,7 +127,7 @@ func TestCreateShareTokenFormat(t *testing.T) {
 			t.Fatalf("CreateShare %d: %v", i, err)
 		}
 		if !re.MatchString(tok) {
-			t.Fatalf("share token %q does not match aaa-bbb-ccc format", tok)
+			t.Fatalf("share token %q is not 26 lowercase base32 characters", tok)
 		}
 		if seen[tok] {
 			t.Fatalf("duplicate share token %q", tok)
@@ -138,5 +138,51 @@ func TestCreateShareTokenFormat(t *testing.T) {
 		if err != nil || gotSh.ID != sh.ID || gotIt.ID != itemID {
 			t.Fatalf("InspectShare(%q): err=%v sh=%+v it=%+v", tok, err, gotSh, gotIt)
 		}
+	}
+}
+
+func TestShareHashesAreKeyedAndLegacyRowsUpgraded(t *testing.T) {
+	dir := t.TempDir()
+	encKey, _ := crypto.DeriveKeys("0123456789abcdef-share-test")
+	st, err := New(dir, encKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	itemID, err := st.AddText(TypeSnippet, "Share Test", "hello world")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tok, _, err := st.CreateShare(itemID, time.Hour, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A link created before keyed hashing, stored as a bare SHA-256 digest.
+	const oldTok = "kqz-mnp-xvb"
+	if _, err := st.db.Exec(`INSERT INTO shares(token_hash, item_id, expires_at, max_views, views, created_at) VALUES(?,?,?,0,0,?)`,
+		shareDigest(oldTok), itemID, time.Now().Add(time.Hour).Unix(), time.Now().Unix()); err != nil {
+		t.Fatal(err)
+	}
+	st.Close()
+
+	for range 2 { // the upgrade must be safe to run on every start
+		if st, err = New(dir, encKey); err != nil {
+			t.Fatal(err)
+		}
+		for _, raw := range []string{tok, oldTok} {
+			if _, _, err := st.InspectShare(raw); err != nil {
+				t.Fatalf("share %q stopped working after reopen: %v", raw, err)
+			}
+			var n int
+			if err := st.db.QueryRow(`SELECT COUNT(*) FROM shares WHERE token_hash=?`, shareDigest(raw)).Scan(&n); err != nil || n != 0 {
+				t.Fatalf("share %q is still stored as an unkeyed digest (n=%d err=%v)", raw, n, err)
+			}
+		}
+		st.Close()
+	}
+
+	otherKey, _ := crypto.DeriveKeys("a-different-secret-0123456789")
+	if (&Store{shareKey: crypto.DeriveSubkey(encKey, "stash-share-v1")}).hashShareToken(tok) ==
+		(&Store{shareKey: crypto.DeriveSubkey(otherKey, "stash-share-v1")}).hashShareToken(tok) {
+		t.Fatal("share hash does not depend on the install's secret")
 	}
 }
