@@ -205,17 +205,32 @@
     window.history.replaceState(null, '', nextUrl);
   }
 
+  function fetchPage() {
+    return fetchItems({
+      type: filterType,
+      q: searchQuery,
+      tag: filterTag,
+      sort: sortMode,
+      page,
+    });
+  }
+
+  let loadSeq = 0;
+
   async function loadItems() {
     if (!authenticatedUser) return;
+    // Responses can arrive out of order; only the newest request may change what is shown.
+    const seq = ++loadSeq;
     try {
       error = '';
-      const res = await fetchItems({
-        type: filterType,
-        q: searchQuery,
-        tag: filterTag,
-        sort: sortMode,
-        page,
-      });
+      let res = await fetchPage();
+      // The page may be gone, for example after deleting its last item: go back one, else to the first.
+      for (const earlier of [page - 1, 1]) {
+        if (seq !== loadSeq || res.items?.length || page <= 1) break;
+        page = earlier;
+        res = await fetchPage();
+      }
+      if (seq !== loadSeq) return;
       items = res.items ?? [];
       counts = res.counts ?? counts;
       tags = res.tags ?? [];
@@ -223,13 +238,14 @@
       updatedAt = `Updated ${new Date().toLocaleTimeString()}`;
       syncUrlState();
     } catch (err) {
+      if (seq !== loadSeq) return;
       if (err instanceof UnauthorizedError) {
         handleUnauthorized();
         return;
       }
       error = err instanceof Error ? err.message : String(err);
     } finally {
-      loading = false;
+      if (seq === loadSeq) loading = false;
     }
   }
 
