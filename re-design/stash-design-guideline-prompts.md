@@ -2,12 +2,16 @@
 
 This document provides reusable Markdown design guideline prompts for LLMs generating, reviewing, or refactoring UI views for **stash** (`redmatter.fun`), incorporating both the **dark-mode AES-256 vault** redesigns (Card View, Table View, Expandable Rows, Vault Status & Security) and the **light-mode Card View** redesign.
 
+The prompts describe the target design, not the current UI. The app already has card and table views, expandable table rows, dark and light mode, type and tag filters, sorting, and the vault status dialog. It does **not** have row checkboxes, a sync status, a rows-per-page selector or total count (pages hold 50 items), a storage progress ring, session locations, a cipher table, or secret rotation in the UI (that is the `stash rotate-secret` command). Do not add controls for these without the backend work.
+
+**Encryption claims:** Stash encrypts on the server, which holds the master secret. Never describe it as client-side, end-to-end, or zero-knowledge.
+
 ---
 
 ## 1. Master System Prompt (All Views)
 
 ```markdown
-You are a senior UI/UX engineer designing interfaces for **stash**, a client-side AES-256 encrypted personal vault and developer artifact manager.
+You are a senior UI/UX engineer designing interfaces for **stash**, a self-hosted personal vault and developer artifact manager that encrypts everything at rest with AES-256-GCM on the server. Never call it client-side encrypted, end-to-end encrypted, or zero-knowledge.
 
 ### Core Aesthetic & Tokens
 - **Themes**: Support both a **dark slate vault theme** (default for secrets/crypto views: deep navy-charcoal canvas, hairline slate borders, crisp cyan/indigo accents) and a **light-mode theme** (off-white canvas, subtle hairline borders, high-contrast ink for reading long notes and previews).
@@ -57,8 +61,8 @@ Design the **stash** Table View for dense triage across dozens of encrypted item
 ```markdown
 Design the **Vault Status & Security** view as an operational audit screen with clear hierarchy and zero ambiguity.
 
-- **Top KPI Row**: Four balanced cards—`Storage & Disk Usage` (progress ring/bar + DB/blob counts), `Vault Inventory` (total + per-type pills), `Cryptographic Health` (`AES-256-GCM Verified`, zero-knowledge note), and `Security Sessions` (active count + share-link summary).
-- **Backup Card**: Dedicated `Encrypted Backup (.zip)` block explaining atomic snapshot + master secret requirements, paired with primary download and key-rotation actions.
+- **Top KPI Row**: Four balanced cards—`Storage & Disk Usage` (progress ring/bar + DB/blob counts), `Vault Inventory` (total + per-type pills), `Cryptographic Health` (`AES-256-GCM` at rest, with a note that item types, sizes, and timestamps are not encrypted), and `Security Sessions` (active count + share-link summary).
+- **Backup Card**: Dedicated `Encrypted Backup (.zip)` block explaining atomic snapshot + master secret requirements, paired with a primary download action and a pointer to the `stash rotate-secret` command.
 - **Sessions & Policy**: List active devices with IP, location/network tag, expiration, `Current` badge, per-row `Revoke`, a top-level `Revoke All Other Sessions` button, an explicit empty state for `Active Share Links (0)`, and a compact cipher/KDF audit table.
 ```
 

@@ -1,17 +1,31 @@
-# Stash – Implementation Plan (Phase 1 / v1 MVP)
+# Stash – Implementation Plan
 
-Stack: Go, `net/http`, `html/template`, SQLite (pure-Go `modernc.org/sqlite`), vanilla CSS/JS (tiny). Stdlib crypto only.
+Everything planned for v1 and the v2 roadmap is built. This page keeps the steps of the original plan and describes how each one works today; the first version is in the git history. Setup and operation are covered in the [README](../README.md), the requirements in [stash.prd.txt](stash.prd.txt).
+
+Stack: Go with `net/http`, SQLite (pure-Go `modernc.org/sqlite`), `goldmark` for Markdown, and a Svelte 5 + Vite + TypeScript frontend embedded in the binary. Cryptography uses the Go standard library only.
 
 ## Steps
-1. **Repo setup** – `git init`, `.gitignore` (data dir, binaries), `go mod init stash`.
-2. **Config** (`config.go`) – env vars: `STASH_USER`, `STASH_PASSWORD` (hashed in memory at start) or `STASH_PASSWORD_HASH`, `STASH_SECRET` (master key, hex/any string → SHA-256 → 32-byte AES key and HMAC key), `STASH_ADDR`, `STASH_DATA`, `STASH_MAX_UPLOAD`.
-3. **Crypto** (`crypto.go`) – AES-256-GCM seal/open with random nonce; PBKDF2-SHA256 salted password hash (`crypto/pbkdf2`), constant-time compare.
-4. **Storage** (`store.go`) – SQLite table `items(id, type, title, filename, size, body_enc, blob_name, created_at)`. Text bodies are encrypted. Search on text bodies requires decrypting → done in Go (single-user scale). Blobs are written as `<random-hex>.bin` encrypted files inside `data/blobs`; original filename is only metadata (sanitized with `filepath.Base` + stripping control chars), so path traversal is impossible. Delete removes row + blob.
-5. **Auth** (`auth.go`) – login/logout, HMAC-signed session cookie (HttpOnly, SameSite=Lax, Secure when TLS or `X-Forwarded-Proto: https`), expiry, middleware that redirects unauthenticated requests to `/login`; CSRF protection for POSTs via SameSite + Origin/Sec-Fetch-Site check; basic login rate limiting.
-6. **Handlers** (`handlers.go`) – `GET /` feed (with `?q=` & `?type=`), `POST /items` (snippet/note/file multipart), `GET /files/{id}` download (`Content-Disposition: attachment`, `nosniff`), `GET /items/{id}/raw` for copy, `POST /items/{id}/delete`, `POST /logout`.
-7. **UI** (`templates/`, `static/`) – login page, one-column feed, composer (type tabs: Snippet/Note/File), search + type filter, badges, Copy button (clipboard API + "Copied" feedback), delete with `confirm()`, new items appear at top via JS fetch + feed refresh (no full reload). Responsive CSS, wrapping monospace, ≥44px tap targets, no horizontal overflow at 375px. Assets via `embed`.
-8. **Tests** (`*_test.go`) – crypto round-trip, filename sanitization/traversal, auth redirect, create/search/filter/delete incl. blob removal, ciphertext-on-disk check.
-9. **Verify & document** – `go vet`, `go test`, run server and smoke-test with curl, README with run instructions; commit.
+1. **Repo setup** – Go code in `internal/`, frontend in `web/`, run and deploy scripts in `scripts/`, server templates in `deploy/`.
+2. **Config** (`internal/config`) – environment variables only, listed in the README. `STASH_SECRET` must be at least 32 characters for a new vault; HKDF-SHA256 derives separate encryption and signing keys from it.
+3. **Crypto** (`internal/crypto`) – AES-256-GCM with a random nonce, bound to the item, file, or field it belongs to. Files use a chunked format (`STSH1`, 64 KiB chunks) that allows seeking and detects truncation. Passwords use PBKDF2-SHA256 with 600,000 iterations and a constant-time comparison.
+4. **Storage** (`internal/store`)
+   - SQLite tables: `items`, `item_files` (files of a bundle), `sessions`, `shares`, and `meta`.
+   - Text, titles, filenames, tags, and session labels are encrypted. Item types, sizes, and timestamps are not. Search decrypts in Go, which is fine at single-user scale.
+   - Files are encrypted as they arrive into `incoming/`, then moved to `blobs/<random-hex>.bin`. The original name is only metadata, so path traversal is impossible.
+   - One process at a time holds a lock on the data directory. The server checks the secret before it changes any data.
+   - `stash rotate-secret` re-encrypts the vault under a new secret. Vaults from older versions are upgraded on startup.
+5. **Auth** (`internal/auth`) – random session tokens in an `HttpOnly`, `SameSite=Lax` cookie (`Secure` over HTTPS), stored as keyed hashes so they can be revoked, valid for 7 days. Cross-site requests are rejected by `Sec-Fetch-Site`, `Origin`, or `Referer`. Failed logins and unknown share tokens are rate limited per client.
+6. **Handlers** (`internal/server`) – JSON API under `/api/`, public share pages under `/s/{token}`, and the PWA share target. The item and vault routes from earlier versions, without the `/api` prefix, still work. API requests without a session get `401`; the older `GET` routes redirect to the login page.
+7. **UI** (`web/src`) – login, composer (snippet, note, secret, files), card and table views, search with type and tag filters, and dialogs for editing, sharing, QR codes, and vault status. Dark and light mode, usable at 375 px.
+8. **Tests** (`*_test.go`) – encryption and truncation, plaintext-on-disk checks, uploads, sessions, rate limits, shares, burn-after-read, upgrades, and secret rotation. `svelte-check` covers the frontend types.
+9. **Deployment** – static binary with a systemd unit and Caddy, or the Docker image.
 
-## Out of scope (Phase 2 roadmap)
-TTL, paste upload, thumbnails, PWA/pinning – design keeps schema extensible (`expires_at` can be added later).
+## v2 roadmap
+| Item | Where it ended up |
+|---|---|
+| Expiry (TTL) and cleanup | 15 minutes to 7 days in the UI, plus burn after reading |
+| Paste upload | Text, images, and files; also drag and drop of files and folders |
+| Thumbnails and preview | Encrypted JPEG thumbnails; previews for images, audio, video, PDF, text, and `.zip` contents |
+| PWA, pinning, relabeling | Installable app with a share target, pinning, and full editing |
+
+Added beyond the plan: masked secrets, bundles, tags, share links, QR codes, session management, and encrypted backups.

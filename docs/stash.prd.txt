@@ -1,3 +1,15 @@
+Status: Phase 1 and Phase 2 are both implemented. The requirements below are the original ones. The app has since gone further or works differently in these places:
+
+- Phase 1, section 1: the login form is part of the app at "/". API requests without a session get a 401 error; only the older non-API GET routes redirect to the login page. Share links are the one deliberate way to open an item without logging in.
+- Phase 1, section 2: Secret and Bundle (several files in one entry) were added as item types. Entries show as one to three columns of cards or as a table, with pinned items first.
+- Phase 1, section 3: search also covers tags. Filters also include Secrets, Images, Docs, Media, Archives, and tags.
+- Phase 1, section 5: titles, filenames, tags, and session labels are encrypted too. Item types, sizes, and timestamps are not.
+- Phase 2, section 1: a 15-minute preset and burn after reading were added.
+- Phase 2, section 3: text and config files (including .pem, .key, and .yaml), PDF, audio, video, and .zip contents can also be previewed, not only downloaded. They are served with fixed content types, never as HTML.
+- Phase 2, section 4: titles are encrypted, so editing one rewrites it. Editing a text item also re-encrypts its unchanged text.
+
+How each part is built is described in PLAN.md.
+
 Phase 1: v1 MVP (Core Workflow & Security Baseline)
 Goal: Deliver a secure, mobile-friendly personal stash where you log in from any device, view a unified list of snippets, notes, and files (including SSH keys and kubeconfig files), copy or download them, and delete them cleanly.
 
