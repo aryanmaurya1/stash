@@ -4,6 +4,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io/fs"
 	"log"
@@ -235,26 +236,27 @@ func ttlLeft(t time.Time) string {
 	}
 }
 
-func parseTTLDuration(spec string) (time.Duration, bool) {
-	switch strings.ToLower(strings.TrimSpace(spec)) {
+// errBadTTL reports an expiry that was given but not understood. Ignoring it would keep data the user
+// expects to disappear.
+var errBadTTL = errors.New("invalid expiry: use never, 15m, 1h, 24h, 7d, 30d, or a duration such as 90m, up to 365 days")
+
+// parseTTLDuration returns 0 for "no expiry".
+func parseTTLDuration(spec string) (time.Duration, error) {
+	spec = strings.ToLower(strings.TrimSpace(spec))
+	switch spec {
 	case "", "never", "0", "none", "clear":
-		return 0, false
-	case "15m":
-		return 15 * time.Minute, true
-	case "1h":
-		return time.Hour, true
-	case "24h", "1d":
-		return 24 * time.Hour, true
+		return 0, nil
+	case "1d":
+		return 24 * time.Hour, nil
 	case "7d":
-		return 7 * 24 * time.Hour, true
+		return 7 * 24 * time.Hour, nil
 	case "30d":
-		return 30 * 24 * time.Hour, true
-	default:
-		if d, err := time.ParseDuration(spec); err == nil && d > 0 && d <= 365*24*time.Hour {
-			return d, true
-		}
-		return 0, false
+		return 30 * 24 * time.Hour, nil
 	}
+	if d, err := time.ParseDuration(spec); err == nil && d > 0 && d <= 365*24*time.Hour {
+		return d, nil
+	}
+	return 0, errBadTTL
 }
 
 func parseBoolForm(v string) bool {
@@ -266,17 +268,19 @@ func parseBoolForm(v string) bool {
 	}
 }
 
-func parseItemOpts(r *http.Request) store.ItemOpts {
+func parseItemOpts(r *http.Request) (store.ItemOpts, error) {
 	var opts store.ItemOpts
 	ttlRaw := strings.TrimSpace(r.FormValue("ttl"))
 	if strings.EqualFold(ttlRaw, "burn") {
 		opts.BurnAfterRead = true
-	} else if d, ok := parseTTLDuration(ttlRaw); ok {
+	} else if d, err := parseTTLDuration(ttlRaw); err != nil {
+		return opts, err
+	} else if d > 0 {
 		opts.ExpiresAt = time.Now().Add(d)
 	}
 	if parseBoolForm(r.FormValue("burn")) {
 		opts.BurnAfterRead = true
 	}
 	opts.Tags = store.ParseTags(r.FormValue("tags"))
-	return opts
+	return opts, nil
 }

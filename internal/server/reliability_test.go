@@ -225,6 +225,39 @@ func TestSlowUploadsOutliveTheReadTimeout(t *testing.T) {
 	}
 }
 
+func TestInvalidExpiryIsRefused(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.Routes()
+	c := login(t, srv)
+	const formType = "application/x-www-form-urlencoded"
+	for _, ttl := range []string{"2d", "soon", "-1h", "9000h", "7"} {
+		if w := do(srv, c, "POST", "/api/items", []byte("type=note&body=x&ttl="+ttl), formType); w.Code != 400 {
+			t.Errorf("create with ttl=%s: %d, want 400", ttl, w.Code)
+		}
+	}
+	if items, _, _ := a.store.List("", "", 10, 0); len(items) != 0 {
+		t.Fatalf("%d items were stored with an expiry that was not understood", len(items))
+	}
+	for ttl, want := range map[string]time.Duration{"": 0, "never": 0, "15m": 15 * time.Minute, "90m": 90 * time.Minute, "1D": 24 * time.Hour, "24h": 24 * time.Hour, "30d": 720 * time.Hour} {
+		if got, err := parseTTLDuration(ttl); got != want || err != nil {
+			t.Errorf("ttl %q: %v, %v", ttl, got, err)
+		}
+	}
+
+	id, _ := a.store.AddTextOpts(store.TypeNote, "", "x", store.ItemOpts{ExpiresAt: time.Now().Add(time.Hour)})
+	expires := func() bool { it, _ := a.store.Get(id); return !it.ExpiresAt.IsZero() }
+	base := fmt.Sprintf("/api/items/%d", id)
+	if w := do(srv, c, "POST", base+"/edit", []byte("body=y&ttl=2d"), formType); w.Code != 400 || !expires() {
+		t.Errorf("edit with ttl=2d: %d, still expires: %v", w.Code, expires())
+	}
+	if w := do(srv, c, "POST", base+"/share", []byte("ttl=2d"), formType); w.Code != 400 {
+		t.Errorf("share with ttl=2d: %d", w.Code)
+	}
+	if w := do(srv, c, "POST", base+"/edit", []byte("body=y&ttl=never"), formType); w.Code >= 400 || expires() {
+		t.Errorf("edit with ttl=never: %d, still expires: %v", w.Code, expires())
+	}
+}
+
 func TestPhonePhotoThumbnailIsUpright(t *testing.T) {
 	a, _ := testApp(t)
 	srv := a.Routes()

@@ -29,9 +29,12 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 
 	typ := r.FormValue("type")
 	title := store.TruncateRunes(strings.TrimSpace(r.FormValue("title")), 200)
-	opts := parseItemOpts(r)
+	opts, err := parseItemOpts(r)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	var id int64
-	var err error
 
 	switch typ {
 	case store.TypeSnippet, store.TypeNote, store.TypeSecret:
@@ -571,11 +574,14 @@ func (a *App) edit(w http.ResponseWriter, r *http.Request) {
 		opts.Tags = store.ParseTags(r.FormValue("tags"))
 	}
 	if ttlSpec := strings.TrimSpace(r.FormValue("ttl")); ttlSpec != "" && ttlSpec != "keep" {
+		d, err := parseTTLDuration(ttlSpec)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		opts.UpdateExpiry = true
-		if d, ok := parseTTLDuration(ttlSpec); ok {
+		if d > 0 {
 			opts.ExpiresAt = time.Now().Add(d)
-		} else {
-			opts.ExpiresAt = time.Time{}
 		}
 	}
 	if _, hasBurn := r.Form["burn"]; hasBurn {

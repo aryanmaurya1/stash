@@ -25,9 +25,13 @@ func (a *App) createShare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad form", http.StatusBadRequest)
 		return
 	}
-	ttl, ok := parseTTLDuration(r.FormValue("ttl"))
-	if !ok {
-		ttl = 24 * time.Hour
+	ttl, err := parseTTLDuration(r.FormValue("ttl"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	if ttl == 0 {
+		ttl = 24 * time.Hour // share links always expire
 	}
 	maxViews := 1
 	if mv, err := strconv.Atoi(strings.TrimSpace(r.FormValue("max_views"))); err == nil && mv >= 0 && mv <= 10000 {
