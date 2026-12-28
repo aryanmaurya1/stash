@@ -10,17 +10,58 @@ import (
 	"image/jpeg"
 	_ "image/png"
 	"io"
+	"math"
 )
 
 const (
 	thumbMaxDim  = 480
 	thumbQuality = 55
+	// maxDecodeBytes caps the decoded size of one image (about 50 megapixels at 4 bytes per pixel).
+	maxDecodeBytes = 200 << 20
 )
+
+// decodeSlots bounds how many full-size images are held in memory at once.
+var decodeSlots = make(chan struct{}, 2)
+
+// decodedSize estimates the bytes needed to hold the decoded pixels of an image.
+func decodedSize(cfg image.Config) int64 {
+	bytesPerPixel := int64(4)
+	switch cfg.ColorModel {
+	case color.RGBA64Model, color.NRGBA64Model:
+		bytesPerPixel = 8
+	}
+	w, h := int64(cfg.Width), int64(cfg.Height)
+	if w <= 0 || h <= 0 {
+		return 0
+	}
+	if w > maxDecodeBytes || h > maxDecodeBytes {
+		return math.MaxInt64
+	}
+	return w * h * bytesPerPixel
+}
 
 // MakeThumbnail decodes an image from r, downscales it to fit within 480px
 // (preserving aspect ratio), and encodes a lightweight JPEG thumbnail.
-// Returns (nil, false, nil) if the image format is unsupported so callers can fall back.
-func MakeThumbnail(r io.Reader) ([]byte, bool, error) {
+// Returns (nil, false, nil) if the image format is unsupported, or if decoding it would need more
+// than maxDecodeBytes, so callers can fall back to serving the original.
+func MakeThumbnail(r io.ReadSeeker) ([]byte, bool, error) {
+	// Check the declared size first: a tiny compressed file can expand to gigabytes of pixels.
+	cfg, _, err := image.DecodeConfig(r)
+	if err != nil {
+		if err == image.ErrFormat {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if decodedSize(cfg) > maxDecodeBytes {
+		return nil, false, nil
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, false, err
+	}
+
+	decodeSlots <- struct{}{}
+	defer func() { <-decodeSlots }()
 	src, _, err := image.Decode(r)
 	if err != nil {
 		if err == image.ErrFormat {
