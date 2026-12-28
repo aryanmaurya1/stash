@@ -1,7 +1,6 @@
 package store
 
 import (
-	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -16,8 +15,11 @@ func (s *Store) CreateSession(idHash, user string, exp time.Time) error {
 func (s *Store) CreateSessionWithMeta(idHash, user, label string, exp time.Time) error {
 	now := time.Now().Unix()
 	_, _ = s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now)
-	label = TruncateRunes(strings.TrimSpace(label), 120)
-	_, err := s.db.Exec(`INSERT INTO sessions(id_hash, user, expires_at, created_at, label) VALUES(?,?,?,?,?)`,
+	label, err := sealField(s.key, sessionField(idHash), TruncateRunes(strings.TrimSpace(label), 120))
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO sessions(id_hash, user, expires_at, created_at, label) VALUES(?,?,?,?,?)`,
 		idHash, user, exp.Unix(), now, label)
 	return err
 }
@@ -27,7 +29,10 @@ func (s *Store) UpdateSessionLabel(idHash, label string) {
 	if idHash == "" || label == "" {
 		return
 	}
-	label = TruncateRunes(strings.TrimSpace(label), 120)
+	label, err := sealField(s.key, sessionField(idHash), TruncateRunes(strings.TrimSpace(label), 120))
+	if err != nil {
+		return
+	}
 	_, _ = s.db.Exec(`UPDATE sessions SET label=? WHERE id_hash=?`, label, idHash)
 }
 
@@ -55,20 +60,18 @@ func (s *Store) SyncCredentialTag(tag string) (int64, error) {
 	}
 	defer tx.Rollback()
 
-	var prev string
-	err = tx.QueryRow(`SELECT value FROM meta WHERE key='credential_tag'`).Scan(&prev)
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	prev, err := metaGet(tx, metaCredentialTag)
+	if err != nil {
 		return 0, err
 	}
-	if err == nil && prev == tag {
+	if prev == tag {
 		return 0, nil
 	}
 	res, err := tx.Exec(`DELETE FROM sessions`)
 	if err != nil {
 		return 0, err
 	}
-	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('credential_tag', ?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, tag); err != nil {
+	if err := metaSet(tx, metaCredentialTag, tag); err != nil {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
@@ -104,7 +107,7 @@ func (s *Store) ListSessions(currentIDHash string) ([]SessionInfo, error) {
 		out = append(out, SessionInfo{
 			ID:        shortID,
 			User:      user,
-			Label:     label,
+			Label:     s.openField(sessionField(idHash), label),
 			CreatedAt: created,
 			ExpiresAt: expires,
 			Current:   currentIDHash != "" && idHash == currentIDHash,

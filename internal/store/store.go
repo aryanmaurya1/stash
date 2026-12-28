@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -19,24 +20,28 @@ import (
 
 // Store manages the SQLite database and encrypted blob directory on disk.
 type Store struct {
-	db        *sql.DB
-	dataDir   string
-	blobDir   string
-	dbPath    string
+	db      *sql.DB
+	dataDir string
+	blobDir string
+	dbPath  string
+	lock    *dirLock
+
+	// incomingDir holds uploads that are encrypted but not yet attached to an item.
+	incomingDir string
+
 	key       []byte
 	shareKey  []byte
 	stopOnce  sync.Once
 	stopPurge chan struct{}
-
-	// incomingDir holds uploads that are encrypted but not yet attached to an item.
-	incomingDir string
 
 	burnMu  sync.Mutex
 	burning map[int64]struct{} // burn-after-read items currently being delivered
 }
 
 // New opens or initializes the SQLite database and encrypted blobs directory inside dataDir,
-// runs idempotent schema migrations, and starts background TTL cleanup.
+// runs idempotent schema migrations, and starts background TTL cleanup. It fails with ErrWrongSecret
+// if key is not the one the data was encrypted with, and with ErrInUse if another process has the
+// directory open. Call MigrateLegacy next, before reading or writing items.
 func New(dataDir string, key []byte) (*Store, error) {
 	blobDir := filepath.Join(dataDir, "blobs")
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
@@ -46,12 +51,36 @@ func New(dataDir string, key []byte) (*Store, error) {
 	if err := os.MkdirAll(incomingDir, 0o700); err != nil {
 		return nil, err
 	}
+	lock, err := lockDataDir(dataDir)
+	if err != nil {
+		return nil, err
+	}
+	st, err := open(dataDir, key)
+	if err != nil {
+		lock.release()
+		return nil, err
+	}
+	st.lock = lock
+	st.incomingDir = incomingDir
+	st.clearIncoming()
+	_, _ = st.PurgeExpired()
+	go st.purgeLoop()
+	return st, nil
+}
+
+// open prepares the database and, if the key can be confirmed, upgrades its contents.
+func open(dataDir string, key []byte) (*Store, error) {
 	dbPath := filepath.Join(dataDir, "stash.db")
 	db, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
+	// Overwrite deleted and replaced values instead of leaving them in free pages.
+	if _, err := db.Exec(`PRAGMA secure_delete = ON`); err != nil {
+		db.Close()
+		return nil, err
+	}
 	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS items (
 		id INTEGER PRIMARY KEY AUTOINCREMENT,
 		type TEXT NOT NULL,
@@ -143,22 +172,21 @@ func New(dataDir string, key []byte) (*Store, error) {
 	st := &Store{
 		db:        db,
 		dataDir:   dataDir,
-		blobDir:   blobDir,
+		blobDir:   filepath.Join(dataDir, "blobs"),
 		dbPath:    dbPath,
 		key:       key,
 		shareKey:  crypto.DeriveSubkey(key, "stash-share-v1"),
 		stopPurge: make(chan struct{}),
 		burning:   map[int64]struct{}{},
-
-		incomingDir: incomingDir,
 	}
-	if err := st.rekeyShareHashes(); err != nil {
+	known, err := st.checkKey()
+	if err == nil && known {
+		err = st.upgradeMetadata()
+	}
+	if err != nil {
 		db.Close()
-		return nil, fmt.Errorf("upgrade share links: %w", err)
+		return nil, err
 	}
-	st.clearIncoming()
-	_, _ = st.PurgeExpired()
-	go st.purgeLoop()
 	return st, nil
 }
 
@@ -177,8 +205,14 @@ func (s *Store) purgeLoop() {
 
 // Close stops background expiration checks and closes the SQLite handle.
 func (s *Store) Close() error {
+	s.stopPurging()
+	err := s.db.Close()
+	s.lock.release()
+	return err
+}
+
+func (s *Store) stopPurging() {
 	s.stopOnce.Do(func() { close(s.stopPurge) })
-	return s.db.Close()
 }
 
 // PurgeExpired removes any expired items (plus their encrypted blobs and cached thumbnails),
@@ -244,7 +278,8 @@ func (s *Store) removeBlobFiles(blobName string) {
 }
 
 // MigrateLegacy upgrades any pre-HKDF items or single-GCM blob files in place to the
-// current HKDF key + AAD + 64 KiB seekable stream format and deletes old blob files.
+// current HKDF key + AAD + 64 KiB seekable stream format and deletes old blob files, then upgrades
+// metadata. Nothing is rewritten unless the key is confirmed against existing data first.
 func (s *Store) MigrateLegacy(legacyKey []byte) (migratedText, migratedFiles int, err error) {
 	type rowData struct {
 		id       int64
@@ -270,6 +305,14 @@ func (s *Store) MigrateLegacy(legacyKey []byte) (migratedText, migratedFiles int
 		return 0, 0, err
 	}
 	rows.Close()
+
+	if known, err := s.checkKey(); err != nil {
+		return 0, 0, err
+	} else if !known {
+		if err := s.verifyLegacyKey(legacyKey); err != nil {
+			return 0, 0, err
+		}
+	}
 
 	for _, r := range list {
 		if r.typ != TypeFile && r.typ != TypeBundle && len(r.enc) > 0 {
@@ -340,7 +383,76 @@ func (s *Store) MigrateLegacy(legacyKey []byte) (migratedText, migratedFiles int
 			migratedFiles++
 		}
 	}
+	if err := s.upgradeMetadata(); err != nil {
+		return migratedText, migratedFiles, fmt.Errorf("upgrade metadata: %w", err)
+	}
 	return migratedText, migratedFiles, nil
+}
+
+// verifyLegacyKey confirms the key for a database without a key marker by decrypting existing data.
+// One success is enough; it fails only if there was something to try and nothing opened.
+func (s *Store) verifyLegacyKey(legacyKey []byte) error {
+	tried := false
+	bodies, err := s.db.Query(`SELECT id, type, body_enc FROM items WHERE length(body_enc) > 0`)
+	if err != nil {
+		return err
+	}
+	defer bodies.Close()
+	for bodies.Next() {
+		var id int64
+		var typ string
+		var enc []byte
+		if err := bodies.Scan(&id, &typ, &enc); err != nil {
+			return err
+		}
+		tried = true
+		if _, err := crypto.OpenWithAAD(s.key, enc, itemAAD(id, typ)); err == nil {
+			return nil
+		}
+		for _, k := range [][]byte{legacyKey, s.key} {
+			if _, err := crypto.Open(k, enc); err == nil {
+				return nil
+			}
+		}
+	}
+	if err := bodies.Err(); err != nil {
+		return err
+	}
+	bodies.Close()
+
+	blobs, err := s.db.Query(`SELECT blob_name FROM items WHERE blob_name <> '' UNION SELECT blob_name FROM item_files`)
+	if err != nil {
+		return err
+	}
+	defer blobs.Close()
+	for blobs.Next() {
+		var name string
+		if err := blobs.Scan(&name); err != nil {
+			return err
+		}
+		p, err := s.blobPath(name)
+		if err != nil {
+			continue
+		}
+		f, err := os.Open(p)
+		if err != nil {
+			continue
+		}
+		_, err = crypto.OpenStreamFile(s.key, blobAAD(name), f)
+		f.Close()
+		if err == nil {
+			return nil
+		}
+		// Older whole-file blobs are decrypted, and so verified, by the migration itself.
+		tried = tried || !errors.Is(err, crypto.ErrNotStream)
+	}
+	if err := blobs.Err(); err != nil {
+		return err
+	}
+	if tried {
+		return ErrWrongSecret
+	}
+	return nil
 }
 
 // Stats returns storage metrics and active session/share counts for the Vault modal.
@@ -366,7 +478,8 @@ func (s *Store) Stats() (VaultStats, error) {
 }
 
 // WriteEncryptedBackup streams a .zip backup containing an atomic SQLite snapshot (VACUUM INTO)
-// and all encrypted blob/thumbnail files. No plaintext is ever written to the archive.
+// and all encrypted blob/thumbnail files. Everything the user typed or uploaded is encrypted; item types,
+// sizes, timestamps, and counts are readable without STASH_SECRET.
 func (s *Store) WriteEncryptedBackup(w io.Writer) error {
 	_, _ = s.PurgeExpired()
 	snapName := "backup-snap-" + strings.TrimSuffix(randomName(), ".bin") + ".db"

@@ -37,27 +37,27 @@ func (s *Store) hashShareToken(raw string) string {
 }
 
 // rekeyShareHashes upgrades unkeyed token hashes in place. Existing links keep working.
-func (s *Store) rekeyShareHashes() error {
-	rows, err := s.db.Query(`SELECT id, token_hash FROM shares WHERE token_hash NOT LIKE ?`, shareHashPrefix+"%")
+func (s *Store) rekeyShareHashes(tx *sql.Tx) error {
+	rows, err := tx.Query(`SELECT id, token_hash FROM shares WHERE token_hash NOT LIKE ?`, shareHashPrefix+"%")
 	if err != nil {
 		return err
 	}
+	defer rows.Close()
 	old := map[int64]string{}
 	for rows.Next() {
 		var id int64
 		var digest string
 		if err := rows.Scan(&id, &digest); err != nil {
-			rows.Close()
 			return err
 		}
 		old[id] = digest
 	}
-	rows.Close()
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	rows.Close()
 	for id, digest := range old {
-		if _, err := s.db.Exec(`UPDATE shares SET token_hash=? WHERE id=?`, s.keyShareDigest(digest), id); err != nil {
+		if _, err := tx.Exec(`UPDATE shares SET token_hash=? WHERE id=?`, s.keyShareDigest(digest), id); err != nil {
 			return err
 		}
 	}
@@ -175,6 +175,8 @@ func (s *Store) ListShares() ([]Share, error) {
 		if err := rows.Scan(&sh.ID, &sh.ItemID, &title, &fname, &sh.ItemType, &expTS, &sh.MaxViews, &sh.Views, &createdTS); err != nil {
 			return nil, err
 		}
+		title = s.openField(itemField(sh.ItemID, "title"), title)
+		fname = s.openField(itemField(sh.ItemID, "filename"), fname)
 		if title != "" {
 			sh.ItemTitle = title
 		} else if fname != "" {

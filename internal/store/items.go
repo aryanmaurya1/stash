@@ -50,23 +50,37 @@ func (s *Store) AddText(typ, title, body string) (int64, error) {
 	return s.AddTextOpts(typ, title, body, ItemOpts{})
 }
 
-// insertItem adds an item row. A text body is bound to the row ID, so it is encrypted after the insert assigns it.
+// insertItem adds an item row. Fields bound to the row ID are encrypted after the insert assigns it.
 func (s *Store) insertItem(tx *sql.Tx, it Item, opts ItemOpts) (int64, error) {
 	now := time.Now().Unix()
-	res, err := tx.Exec(`INSERT INTO items(type,title,filename,size,blob_name,created_at,updated_at,expires_at,burn_after_read,tags) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		it.Type, it.Title, it.Filename, it.Size, it.BlobName, now, now, expToUnix(opts.ExpiresAt), boolToInt(opts.BurnAfterRead), encodeTags(opts.Tags))
+	res, err := tx.Exec(`INSERT INTO items(type,size,blob_name,created_at,updated_at,expires_at,burn_after_read) VALUES(?,?,?,?,?,?,?)`,
+		it.Type, it.Size, it.BlobName, now, now, expToUnix(opts.ExpiresAt), boolToInt(opts.BurnAfterRead))
 	if err != nil {
 		return 0, err
 	}
 	id, err := res.LastInsertId()
-	if err != nil || it.Type == TypeFile || it.Type == TypeBundle {
-		return id, err
-	}
-	body, err := crypto.SealWithAAD(s.key, []byte(it.Body), itemAAD(id, it.Type))
 	if err != nil {
 		return 0, err
 	}
-	_, err = tx.Exec(`UPDATE items SET body_enc=? WHERE id=?`, body, id)
+	title, err := sealField(s.key, itemField(id, "title"), it.Title)
+	if err != nil {
+		return 0, err
+	}
+	filename, err := sealField(s.key, itemField(id, "filename"), it.Filename)
+	if err != nil {
+		return 0, err
+	}
+	tags, err := sealField(s.key, itemField(id, "tags"), encodeTags(opts.Tags))
+	if err != nil {
+		return 0, err
+	}
+	var body []byte
+	if it.Type != TypeFile && it.Type != TypeBundle {
+		if body, err = crypto.SealWithAAD(s.key, []byte(it.Body), itemAAD(id, it.Type)); err != nil {
+			return 0, err
+		}
+	}
+	_, err = tx.Exec(`UPDATE items SET title=?, filename=?, tags=?, body_enc=? WHERE id=?`, title, filename, tags, body, id)
 	return id, err
 }
 
@@ -153,8 +167,12 @@ func (s *Store) AddUploadBundle(title string, uploads []*Upload, opts ItemOpts) 
 		return 0, err
 	}
 	for _, bf := range files {
+		filename, err := sealField(s.key, fileField(bf.BlobName), bf.Filename)
+		if err != nil {
+			return 0, err
+		}
 		if _, err := tx.Exec(`INSERT INTO item_files(item_id, ord, filename, size, blob_name) VALUES(?,?,?,?,?)`,
-			id, bf.Ord, bf.Filename, bf.Size, bf.BlobName); err != nil {
+			id, bf.Ord, filename, bf.Size, bf.BlobName); err != nil {
 			return 0, err
 		}
 	}
@@ -182,7 +200,9 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 		it.ExpiresAt = time.Unix(expTS, 0)
 	}
 	it.BurnAfterRead = burnInt != 0
-	it.Tags = decodeTags(rawTags)
+	it.Title = s.openField(itemField(it.ID, "title"), it.Title)
+	it.Filename = s.openField(itemField(it.ID, "filename"), it.Filename)
+	it.Tags = decodeTags(s.openField(itemField(it.ID, "tags"), rawTags))
 	if it.Type != TypeFile && it.Type != TypeBundle && enc != nil {
 		pt, err := crypto.OpenWithAAD(s.key, enc, itemAAD(it.ID, it.Type))
 		if err != nil {
@@ -221,6 +241,7 @@ func (s *Store) loadBundleFiles(items []*Item) error {
 		if err := rows.Scan(&bf.ID, &itemID, &bf.Ord, &bf.Filename, &bf.Size, &bf.BlobName); err != nil {
 			return err
 		}
+		bf.Filename = s.openField(fileField(bf.BlobName), bf.Filename)
 		if it := byID[itemID]; it != nil {
 			it.Files = append(it.Files, bf)
 		}
@@ -313,6 +334,7 @@ func (s *Store) FilteredTypeCounts(q, tag string) (tc TypeCounts) {
 		for rows.Next() {
 			var r liteRow
 			if err := rows.Scan(&r.id, &r.typ, &r.fname); err == nil {
+				r.fname = s.openField(itemField(r.id, "filename"), r.fname)
 				if r.typ == TypeBundle {
 					hasBundle = true
 				}
@@ -324,13 +346,13 @@ func (s *Store) FilteredTypeCounts(q, tag string) (tc TypeCounts) {
 		var bundleNames map[int64][]string
 		if hasBundle {
 			bundleNames = map[int64][]string{}
-			frows, err := s.db.Query(`SELECT item_id, filename FROM item_files ORDER BY ord ASC, id ASC`)
+			frows, err := s.db.Query(`SELECT item_id, blob_name, filename FROM item_files ORDER BY ord ASC, id ASC`)
 			if err == nil {
 				for frows.Next() {
 					var iid int64
-					var fn string
-					if frows.Scan(&iid, &fn) == nil {
-						bundleNames[iid] = append(bundleNames[iid], fn)
+					var blob, fn string
+					if frows.Scan(&iid, &blob, &fn) == nil {
+						bundleNames[iid] = append(bundleNames[iid], s.openField(fileField(blob), fn))
 					}
 				}
 				frows.Close()
@@ -394,16 +416,17 @@ func matchesItem(it *Item, qLower, tagLower string) bool {
 // AllTags returns every tag in use across non-expired items sorted by count desc, name asc.
 func (s *Store) AllTags() ([]TagCount, error) {
 	_, _ = s.PurgeExpired()
-	rows, err := s.db.Query(`SELECT tags FROM items WHERE tags <> ''`)
+	rows, err := s.db.Query(`SELECT id, tags FROM items WHERE tags <> ''`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	counts := map[string]int{}
 	for rows.Next() {
+		var id int64
 		var raw string
-		if err := rows.Scan(&raw); err == nil {
-			for _, t := range decodeTags(raw) {
+		if err := rows.Scan(&id, &raw); err == nil {
+			for _, t := range decodeTags(s.openField(itemField(id, "tags"), raw)) {
 				counts[t]++
 			}
 		}
@@ -560,10 +583,18 @@ func (s *Store) UpdateOpts(id int64, title, body string, opts EditOpts) error {
 		burn = opts.BurnAfterRead
 	}
 	now := time.Now().Unix()
+	encTitle, err := sealField(s.key, itemField(id, "title"), title)
+	if err != nil {
+		return err
+	}
+	encTags, err := sealField(s.key, itemField(id, "tags"), encodeTags(tags))
+	if err != nil {
+		return err
+	}
 
 	if it.Type == TypeFile || it.Type == TypeBundle {
 		_, err = s.db.Exec(`UPDATE items SET title=?, tags=?, expires_at=?, burn_after_read=?, updated_at=? WHERE id=?`,
-			title, encodeTags(tags), expToUnix(exp), boolToInt(burn), now, id)
+			encTitle, encTags, expToUnix(exp), boolToInt(burn), now, id)
 		return err
 	}
 	enc, err := crypto.SealWithAAD(s.key, []byte(body), itemAAD(it.ID, it.Type))
@@ -571,7 +602,7 @@ func (s *Store) UpdateOpts(id int64, title, body string, opts EditOpts) error {
 		return err
 	}
 	_, err = s.db.Exec(`UPDATE items SET title=?, body_enc=?, size=?, tags=?, expires_at=?, burn_after_read=?, updated_at=? WHERE id=?`,
-		title, enc, len(body), encodeTags(tags), expToUnix(exp), boolToInt(burn), now, id)
+		encTitle, enc, len(body), encTags, expToUnix(exp), boolToInt(burn), now, id)
 	return err
 }
 
