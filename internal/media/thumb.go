@@ -41,12 +41,12 @@ func decodedSize(cfg image.Config) int64 {
 }
 
 // MakeThumbnail decodes an image from r, downscales it to fit within 480px
-// (preserving aspect ratio), and encodes a lightweight JPEG thumbnail.
+// (preserving aspect ratio), turns it upright, and encodes a lightweight JPEG thumbnail.
 // Returns (nil, false, nil) if the image format is unsupported, or if decoding it would need more
 // than maxDecodeBytes, so callers can fall back to serving the original.
 func MakeThumbnail(r io.ReadSeeker) ([]byte, bool, error) {
 	// Check the declared size first: a tiny compressed file can expand to gigabytes of pixels.
-	cfg, _, err := image.DecodeConfig(r)
+	cfg, format, err := image.DecodeConfig(r)
 	if err != nil {
 		if err == image.ErrFormat {
 			return nil, false, nil
@@ -55,6 +55,13 @@ func MakeThumbnail(r io.ReadSeeker) ([]byte, bool, error) {
 	}
 	if decodedSize(cfg) > maxDecodeBytes {
 		return nil, false, nil
+	}
+	orientation := 1
+	if format == "jpeg" {
+		if _, err := r.Seek(0, io.SeekStart); err != nil {
+			return nil, false, err
+		}
+		orientation = jpegOrientation(r)
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, false, err
@@ -86,7 +93,8 @@ func MakeThumbnail(r io.ReadSeeker) ([]byte, bool, error) {
 		}
 	}
 
-	dst := resizeBilinear(src, dw, dh)
+	// The thumbnail carries no EXIF data, so it has to be stored upright.
+	dst := orient(resizeBilinear(src, dw, dh), orientation)
 	var out bytes.Buffer
 	if err := jpeg.Encode(&out, dst, &jpeg.Options{Quality: thumbQuality}); err != nil {
 		return nil, false, err

@@ -141,11 +141,30 @@ func (s *Store) blobPath(name string) (string, error) {
 	return filepath.Join(s.blobDir, name), nil
 }
 
+const (
+	thumbPrefix    = "thumb2_"
+	oldThumbPrefix = "thumb_"
+)
+
 func (s *Store) thumbPath(blobName string) (string, error) {
 	if _, err := s.blobPath(blobName); err != nil {
 		return "", err
 	}
-	return filepath.Join(s.blobDir, "thumb_"+blobName), nil
+	return filepath.Join(s.blobDir, thumbPrefix+blobName), nil
+}
+
+// clearOldThumbs removes thumbnails cached by versions that ignored photo orientation. They are made
+// again when next shown.
+func (s *Store) clearOldThumbs() {
+	entries, err := os.ReadDir(s.blobDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), oldThumbPrefix) {
+			_ = os.Remove(filepath.Join(s.blobDir, e.Name()))
+		}
+	}
 }
 
 func (s *Store) sealNewBlob(r io.Reader) (blobName string, size int64, err error) {

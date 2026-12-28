@@ -63,6 +63,7 @@ func New(dataDir string, key []byte) (*Store, error) {
 	st.lock = lock
 	st.incomingDir = incomingDir
 	st.clearIncoming()
+	st.clearOldThumbs()
 	_, _ = st.PurgeExpired()
 	go st.purgeLoop()
 	return st, nil

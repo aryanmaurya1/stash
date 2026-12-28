@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"hash/crc32"
 	"image"
+	"image/color"
 	"image/png"
 	"strings"
 	"testing"
@@ -55,5 +56,65 @@ func TestDecodedSizeAllowsPhonePhotos(t *testing.T) {
 	cfg.Width, cfg.Height = 8064, 6048 // 48 MP
 	if got := decodedSize(cfg); got > maxDecodeBytes {
 		t.Fatalf("48 MP photo needs %d bytes, over the %d cap", got, maxDecodeBytes)
+	}
+}
+
+func TestOrientMatchesExif(t *testing.T) {
+	// A 3x2 image whose pixels are numbered row by row, and what each orientation should show.
+	src := image.NewRGBA(image.Rect(0, 0, 3, 2))
+	for i := range 6 {
+		src.Set(i%3, i/3, color.RGBA{uint8(i + 1), 0, 0, 255})
+	}
+	for o, want := range map[int][][]uint8{
+		0: {{1, 2, 3}, {4, 5, 6}},
+		1: {{1, 2, 3}, {4, 5, 6}},
+		2: {{3, 2, 1}, {6, 5, 4}},
+		3: {{6, 5, 4}, {3, 2, 1}},
+		4: {{4, 5, 6}, {1, 2, 3}},
+		5: {{1, 4}, {2, 5}, {3, 6}},
+		6: {{4, 1}, {5, 2}, {6, 3}},
+		7: {{6, 3}, {5, 2}, {4, 1}},
+		8: {{3, 6}, {2, 5}, {1, 4}},
+		9: {{1, 2, 3}, {4, 5, 6}},
+	} {
+		got := orient(src, o)
+		if got.Bounds().Size() != image.Pt(len(want[0]), len(want)) {
+			t.Errorf("orientation %d: size %v", o, got.Bounds().Size())
+			continue
+		}
+		for y, row := range want {
+			for x, v := range row {
+				if got.RGBAAt(x, y).R != v {
+					t.Errorf("orientation %d: pixel %d,%d is %d, want %d", o, x, y, got.RGBAAt(x, y).R, v)
+				}
+			}
+		}
+	}
+}
+
+func TestJPEGOrientationParsing(t *testing.T) {
+	tiffLE := "II\x2a\x00\x08\x00\x00\x00\x02\x00" + "\x0f\x01\x02\x00\x01\x00\x00\x00abcd" + "\x12\x01\x03\x00\x01\x00\x00\x00\x08\x00\x00\x00"
+	seg := func(marker byte, body string) string {
+		n := len(body) + 2
+		return string([]byte{0xff, marker, byte(n >> 8), byte(n)}) + body
+	}
+	const soi = "\xff\xd8"
+	for name, tc := range map[string]struct {
+		in   string
+		want int
+	}{
+		"little endian, second tag": {soi + seg(0xe0, "JFIF") + seg(0xe1, "http://ns.adobe.com/xap/1.0/") + seg(0xe1, "Exif\x00\x00"+tiffLE), 8},
+		"no exif":                   {soi + seg(0xda, ""), 1},
+		"exif after image data":     {soi + seg(0xda, "") + seg(0xe1, "Exif\x00\x00"+tiffLE), 1},
+		"value out of range":        {soi + seg(0xe1, "Exif\x00\x00"+tiffLE[:len(tiffLE)-4]+"\x09\x00\x00\x00"), 1},
+		"directory out of range":    {soi + seg(0xe1, "Exif\x00\x00II\x2a\x00\xff\xff\xff\xff"), 1},
+		"directory cut off":         {soi + seg(0xe1, "Exif\x00\x00"+tiffLE[:14]), 1},
+		"bad segment size":          {soi + "\xff\xe1\x00\x00", 1},
+		"empty":                     {"", 1},
+		"not a jpeg":                {"\x89PNG", 1},
+	} {
+		if got := jpegOrientation(strings.NewReader(tc.in)); got != tc.want {
+			t.Errorf("%s: %d, want %d", name, got, tc.want)
+		}
 	}
 }
