@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 )
@@ -16,6 +17,13 @@ const (
 	streamHeaderLen = len(StreamMagic) + streamPrefixLen + 8 // magic(6) + noncePrefix(8) + plainLen(8)
 	// StreamChunkSize is the plaintext chunk size (64 KiB) used for streaming encryption.
 	StreamChunkSize = 64 * 1024
+)
+
+var (
+	// ErrNotStream reports that a file is not in the chunked STSH1 format.
+	ErrNotStream = errors.New("not a stream blob")
+	// ErrStreamDamaged reports that a chunked file is shorter or longer than its header says.
+	ErrStreamDamaged = errors.New("encrypted file is truncated or damaged")
 )
 
 func chunkAAD(baseAAD []byte, idx uint32, final bool) []byte {
@@ -105,13 +113,15 @@ type StreamReadSeeker struct {
 }
 
 // OpenStreamFile opens a chunk-encrypted STSH1 file for streaming and random-access decryption.
+// The length in the header is not itself authenticated, so the file size must match it exactly and
+// the chunk sealed as final must verify at that position; a shortened file fails to open.
 func OpenStreamFile(key, aad []byte, f *os.File) (*StreamReadSeeker, error) {
 	var hdr [streamHeaderLen]byte
 	if _, err := io.ReadFull(f, hdr[:]); err != nil {
 		return nil, err
 	}
 	if string(hdr[:len(StreamMagic)]) != StreamMagic {
-		return nil, errors.New("not a stream blob")
+		return nil, ErrNotStream
 	}
 	g, err := newGCM(key)
 	if err != nil {
@@ -125,7 +135,35 @@ func OpenStreamFile(key, aad []byte, f *os.File) (*StreamReadSeeker, error) {
 		curIdx:   -1,
 	}
 	copy(sr.prefix[:], hdr[len(StreamMagic):len(StreamMagic)+streamPrefixLen])
+	if err := sr.verifyEnd(); err != nil {
+		return nil, err
+	}
 	return sr, nil
+}
+
+// verifyEnd authenticates the final chunk, which SealStream always writes with fewer than
+// StreamChunkSize bytes (possibly zero).
+func (s *StreamReadSeeker) verifyEnd() error {
+	fi, err := s.f.Stat()
+	if err != nil {
+		return err
+	}
+	if s.plainLen < 0 || s.plainLen > fi.Size() {
+		return ErrStreamDamaged
+	}
+	overhead := int64(s.gcm.Overhead())
+	last := s.plainLen / StreamChunkSize
+	if fi.Size() != int64(streamHeaderLen)+s.plainLen+(last+1)*overhead {
+		return ErrStreamDamaged
+	}
+	enc := make([]byte, s.plainLen%StreamChunkSize+overhead)
+	if _, err := s.f.ReadAt(enc, int64(streamHeaderLen)+last*(StreamChunkSize+overhead)); err != nil {
+		return err
+	}
+	if _, err := s.gcm.Open(enc[:0], chunkNonce(s.prefix[:], uint32(last)), enc, chunkAAD(s.aad, uint32(last), true)); err != nil {
+		return fmt.Errorf("verify end of encrypted file: %w", err)
+	}
+	return nil
 }
 
 // PlainLen returns the total decrypted byte length recorded in the stream header.

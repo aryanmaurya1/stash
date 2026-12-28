@@ -191,6 +191,10 @@ func (s *Store) OpenBlob(blobName string) (ReadAtSeekCloser, int64, error) {
 	if err == nil {
 		return sr, sr.PlainLen(), nil
 	}
+	if !errors.Is(err, crypto.ErrNotStream) {
+		f.Close()
+		return nil, 0, err
+	}
 	// Fallback for legacy single-GCM blobs
 	if _, serr := f.Seek(0, io.SeekStart); serr != nil {
 		f.Close()
