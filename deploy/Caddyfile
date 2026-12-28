@@ -2,10 +2,10 @@
 # Caddy obtains and renews the HTTPS certificate automatically.
 stash.example.com {
 	request_body {
-		max_size 102MB   # keep >= STASH_MAX_UPLOAD_MB + 2MB multipart overhead
+		max_size 102MiB   # keep >= STASH_MAX_UPLOAD_MB + 2 (use MiB: Caddy reads MB as 1000*1000 bytes)
 	}
 	header Strict-Transport-Security "max-age=31536000; includeSubDomains"
-	@static path /static/*
+	@static path /assets/*
 	encode @static gzip
 	reverse_proxy 127.0.0.1:8080
 }
