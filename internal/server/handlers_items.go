@@ -553,9 +553,10 @@ func (a *App) edit(w http.ResponseWriter, r *http.Request) {
 	if it == nil {
 		return
 	}
-	r.Body = http.MaxBytesReader(w, r.Body, a.max+1<<20)
+	a.limitUpload(w, r)
 	if err := r.ParseForm(); err != nil {
-		http.Error(w, "bad form", http.StatusBadRequest)
+		msg, status := formError(err)
+		http.Error(w, msg, status)
 		return
 	}
 	title := store.TruncateRunes(strings.TrimSpace(r.FormValue("title")), 200)

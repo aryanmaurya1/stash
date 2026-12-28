@@ -16,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"stash/internal/store"
 )
@@ -165,6 +166,62 @@ func TestDamagedItemInAPI(t *testing.T) {
 	}
 	if w := do(srv, c, "POST", base+"/delete", nil, ""); w.Code != 404 {
 		t.Errorf("deleting it again: %d", w.Code)
+	}
+}
+
+// trickle delivers a body in small pieces with a pause before each, then hangs if hang is set.
+type trickle struct {
+	b     []byte
+	pause time.Duration
+	hang  chan struct{}
+}
+
+func (r *trickle) Read(p []byte) (int, error) {
+	if len(r.b) == 0 {
+		if r.hang != nil {
+			<-r.hang
+		}
+		return 0, io.EOF
+	}
+	time.Sleep(r.pause)
+	n := copy(p[:min(len(p), 8<<10)], r.b)
+	r.b = r.b[n:]
+	return n, nil
+}
+
+func TestSlowUploadsOutliveTheReadTimeout(t *testing.T) {
+	a, _ := testApp(t)
+	a.uploadStall = 400 * time.Millisecond
+	c := login(t, a.Routes())
+	srv := httptest.NewUnstartedServer(a.Routes())
+	srv.Config.ReadTimeout = 300 * time.Millisecond
+	srv.Start()
+	defer srv.Close()
+
+	body, ct := multipartBody(t, [][2]string{{"type", "file"}}, "file", make([]byte, 100<<10))
+	send := func(b io.Reader) (int, string) {
+		r, _ := http.NewRequest("POST", srv.URL+"/api/items", b)
+		r.Header.Set("Content-Type", ct)
+		r.Header.Set("Origin", srv.URL)
+		r.AddCookie(c)
+		resp, err := srv.Client().Do(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		msg, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, string(msg)
+	}
+	start := time.Now()
+	code, msg := send(&trickle{b: body, pause: 60 * time.Millisecond})
+	if took := time.Since(start); code >= 400 || took < srv.Config.ReadTimeout*2 {
+		t.Errorf("slow but steady upload after %v: %d %s", took, code, msg)
+	}
+	hang := make(chan struct{})
+	defer close(hang)
+	code, msg = send(&trickle{b: body[:20<<10], hang: hang})
+	if code != http.StatusRequestTimeout || !strings.Contains(msg, "stalled") {
+		t.Errorf("stalled upload: %d %s, want 408", code, msg)
 	}
 }
 

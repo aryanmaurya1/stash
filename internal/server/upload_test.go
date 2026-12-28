@@ -172,10 +172,13 @@ func TestFailedUploadsLeaveNothingBehind(t *testing.T) {
 	}
 	body, ct := multipartBody(t, [][2]string{{"type", "file"}}, "file", over[:900<<10])
 	dropped := &hookReader{r: bytes.NewReader(body), n: len(body) / 2, at: func() error { return errors.New("connection reset") }}
-	if code := post(dropped, ct, "/api/items"); code != 413 {
+	if code := post(dropped, ct, "/api/items"); code != 400 {
 		t.Errorf("dropped connection: got %d", code)
 	}
-	if code := post(strings.NewReader("garbage"), "multipart/form-data; boundary=x", "/share-target"); code != 413 {
+	if code := post(strings.NewReader("garbage"), "multipart/form-data; boundary=x", "/api/items"); code != 400 {
+		t.Errorf("malformed upload: got %d", code)
+	}
+	if code := post(strings.NewReader("garbage"), "multipart/form-data; boundary=x", "/share-target"); code != 400 {
 		t.Errorf("malformed share: got %d", code)
 	}
 	if in, blobs := filesIn(t, filepath.Join(dir, "incoming")), filesIn(t, filepath.Join(dir, "blobs")); in+blobs != 0 {

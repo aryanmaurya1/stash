@@ -70,7 +70,7 @@ func serve() error {
 		Addr:              cfg.Addr,
 		Handler:           app.Routes(),
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       5 * time.Minute,
+		ReadTimeout:       5 * time.Minute, // uploads extend this for as long as data keeps arriving
 		IdleTimeout:       2 * time.Minute,
 	}
 	log.Println("stash listening on", cfg.Addr)

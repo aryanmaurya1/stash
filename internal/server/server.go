@@ -30,6 +30,9 @@ type App struct {
 	indexHTML []byte
 	shareHTML []byte
 	max       int64
+
+	// uploadStall is how long an upload may go without delivering any data.
+	uploadStall time.Duration
 }
 
 // New constructs an App from an initialized Store, Auth manager, and embedded web filesystem.
@@ -52,6 +55,8 @@ func New(st *store.Store, au *auth.Auth, webFS fs.FS, maxUpload int64) (*App, er
 		indexHTML: indexHTML,
 		shareHTML: shareHTML,
 		max:       maxUpload,
+
+		uploadStall: 2 * time.Minute,
 	}, nil
 }
 
