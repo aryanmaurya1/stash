@@ -67,6 +67,23 @@
 
   const totalStagedBytes = $derived(entries.reduce((sum, e) => sum + e.file.size, 0));
 
+  // Closing the composer only hides it while there is something to lose, so the parent asks first.
+  export function status(): 'empty' | 'draft' | 'saving' {
+    if (saving) return 'saving';
+    return title.trim() || body.trim() || tags.trim() || entries.length ? 'draft' : 'empty';
+  }
+
+  function reset() {
+    title = '';
+    body = '';
+    tags = '';
+    burn = false;
+    ttl = 'never';
+    mdTab = 'write';
+    error = '';
+    clearStaged();
+  }
+
   const placeholders: Record<ComposerMode, string> = {
     snippet: 'Paste text, a command, config, or Ctrl+V an image...',
     note: 'Write Markdown (supports GFM tables, code blocks, - [ ] tasks)...',
@@ -94,8 +111,14 @@
     };
   }
 
-  export function stageFiles(files: File[]) {
-    if (!files.length) return;
+  function busy(): boolean {
+    if (saving) onNotify('Wait for the current upload to finish');
+    return saving;
+  }
+
+  /** Adds files to the entry. Returns false if nothing was added. */
+  export function stageFiles(files: File[]): boolean {
+    if (!files.length || busy()) return false;
     mode = 'file';
     error = '';
     const incoming = files.map((f) => makeEntry(f, f.name));
@@ -110,10 +133,11 @@
         groupAsBundle = true;
       }
     }
+    return true;
   }
 
-  export function stageFolder(name: string, items: { file: File; path: string }[]) {
-    if (!items.length) return;
+  export function stageFolder(name: string, items: { file: File; path: string }[]): boolean {
+    if (!items.length || busy()) return false;
     mode = 'file';
     error = '';
     revokeThumbs(entries);
@@ -124,6 +148,7 @@
       customName: it.file.name,
       thumbUrl: '',
     }));
+    return true;
   }
 
   function clearStaged() {
@@ -193,8 +218,8 @@
     }
   }
 
-  export async function handleDataTransfer(dt: DataTransfer | null) {
-    if (!dt) return;
+  export async function handleDataTransfer(dt: DataTransfer | null): Promise<boolean> {
+    if (!dt) return false;
     const rawItems = Array.from(dt.items || [])
       .map((it) => it.webkitGetAsEntry?.())
       .filter((e): e is FileSystemEntry => Boolean(e));
@@ -202,20 +227,16 @@
     if (rawItems.length === 1 && rawItems[0].isDirectory) {
       const collected: { file: File; path: string }[] = [];
       await walkFsEntry(rawItems[0], '', collected);
-      stageFolder(rawItems[0].name, collected);
-      return;
+      return stageFolder(rawItems[0].name, collected);
     }
     if (rawItems.length > 0) {
       const collected: { file: File; path: string }[] = [];
       for (const it of rawItems) {
         await walkFsEntry(it, '', collected);
       }
-      stageFiles(collected.map((c) => c.file));
-      return;
+      return stageFiles(collected.map((c) => c.file));
     }
-    if (dt.files?.length) {
-      stageFiles(Array.from(dt.files));
-    }
+    return stageFiles(Array.from(dt.files || []));
   }
 
   function appendMeta(fd: FormData) {
@@ -231,7 +252,7 @@
 
     const limitBytes = maxUploadBytes || 100 * 1024 * 1024;
     const limitMB = maxUploadMB || 100;
-    const jobs: FormData[] = [];
+    const jobs: { fd: FormData; file?: File }[] = [];
 
     if (mode === 'file') {
       if (!entries.length) {
@@ -252,7 +273,7 @@
           fd.append('paths', en.path);
           fd.append('files', en.file, en.customName.trim() || en.file.name);
         }
-        jobs.push(fd);
+        jobs.push({ fd });
       } else if (entries.length > 1 && groupAsBundle) {
         if (totalStagedBytes > limitBytes) {
           error = `Bundle (${formatSize(totalStagedBytes)}) exceeds ${limitMB} MB limit.`;
@@ -267,7 +288,7 @@
           fd.append('names', fname);
           fd.append('files', en.file, fname);
         }
-        jobs.push(fd);
+        jobs.push({ fd });
       } else {
         for (const en of entries) {
           const fname = en.customName.trim() || en.file.name;
@@ -280,7 +301,7 @@
           fd.set('title', entries.length === 1 ? title.trim() : '');
           appendMeta(fd);
           fd.set('file', en.file, fname);
-          jobs.push(fd);
+          jobs.push({ fd, file: en.file });
         }
       }
     } else {
@@ -294,16 +315,17 @@
       fd.set('title', title.trim());
       fd.set('body', body);
       appendMeta(fd);
-      jobs.push(fd);
+      jobs.push({ fd });
     }
 
     saving = true;
+    let saved = 0;
     progress = 0;
     progressLabel = 'Encrypting & uploading...';
 
     try {
       for (let i = 0; i < jobs.length; i++) {
-        const handle = createItemWithProgress(jobs[i], (loaded, total) => {
+        const handle = createItemWithProgress(jobs[i].fd, (loaded, total) => {
           const frac = total > 0 ? loaded / total : 0;
           const overall = (i + frac) / jobs.length;
           progress = overall;
@@ -316,14 +338,13 @@
         activeUpload = handle;
         await handle.promise;
         activeUpload = null;
+        saved++;
+        // Drop what is stored already, so that a retry after an error does not upload it again.
+        const { file } = jobs[i];
+        if (file) removeEntry(entries.findIndex((en) => en.file === file));
       }
-
-      title = '';
-      body = '';
-      burn = false;
-      ttl = 'never';
-      mdTab = 'write';
-      clearStaged();
+      saving = false;
+      reset();
       onNotify('Saved to stash');
       onSaved();
       onClose?.();
@@ -334,6 +355,10 @@
         return;
       }
       error = err instanceof Error ? err.message : String(err);
+      if (saved > 0) {
+        error = `Saved ${saved} of ${jobs.length} files; the rest are still listed here. ${error}`;
+        onSaved();
+      }
     } finally {
       saving = false;
     }
@@ -353,225 +378,226 @@
     {/if}
   </div>
 
-  <div class="type-seg" role="tablist" aria-label="Entry type">
-    {#each (['snippet', 'note', 'secret', 'file'] as const) as t}
-      <button
-        type="button"
-        role="tab"
-        aria-selected={mode === t}
-        class:active={mode === t}
-        onclick={() => {
-          mode = t;
-          error = '';
-        }}
-      >
-        {t.charAt(0).toUpperCase() + t.slice(1)}
-      </button>
-    {/each}
-  </div>
-
-  <input
-    bind:value={title}
-    type="text"
-    maxlength="200"
-    placeholder="Title (optional)"
-    aria-label="Title"
-  />
-
-  {#if mode === 'file'}
-    <div
-      class="dropzone"
-      class:over={dragOver}
-      role="region"
-      aria-label="File upload dropzone"
-      ondragenter={(e) => {
-        e.preventDefault();
-        dragOver = true;
-      }}
-      ondragover={(e) => {
-        e.preventDefault();
-        dragOver = true;
-      }}
-      ondragleave={(e) => {
-        e.preventDefault();
-        dragOver = false;
-      }}
-      ondrop={async (e) => {
-        e.preventDefault(); // tells the page-wide drop handler that the files are taken
-        dragOver = false;
-        await handleDataTransfer(e.dataTransfer);
-      }}
-    >
-      <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
-        <polyline points="17 8 12 3 7 8" />
-        <line x1="12" y1="3" x2="12" y2="15" />
-      </svg>
-      <span class="drop-hint">Drop files/folders or paste image (max {maxUploadMB} MB)</span>
-      <div class="pick-row">
-        <button type="button" onclick={() => fileInputEl?.click()}>
-          {!folderName && entries.length > 0 ? 'Add files' : 'Choose files'}
+  <fieldset class="fields" disabled={saving}>
+    <div class="type-seg" role="tablist" aria-label="Entry type">
+      {#each (['snippet', 'note', 'secret', 'file'] as const) as t}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={mode === t}
+          class:active={mode === t}
+          onclick={() => {
+            mode = t;
+            error = '';
+          }}
+        >
+          {t.charAt(0).toUpperCase() + t.slice(1)}
         </button>
-        <button type="button" onclick={() => dirInputEl?.click()}>
-          Choose folder
-        </button>
-      </div>
-
-      <input
-        bind:this={fileInputEl}
-        type="file"
-        multiple
-        hidden
-        onchange={(e) => {
-          const list = (e.currentTarget as HTMLInputElement).files;
-          if (list?.length) stageFiles(Array.from(list));
-          (e.currentTarget as HTMLInputElement).value = '';
-        }}
-      />
-      <input
-        bind:this={dirInputEl}
-        type="file"
-        webkitdirectory
-        hidden
-        onchange={(e) => {
-          const list = Array.from((e.currentTarget as HTMLInputElement).files || []);
-          if (list.length) {
-            const root = list[0].webkitRelativePath.split('/')[0] || 'folder';
-            stageFolder(
-              root,
-              list.map((f) => ({ file: f, path: f.webkitRelativePath }))
-            );
-          }
-          (e.currentTarget as HTMLInputElement).value = '';
-        }}
-      />
+      {/each}
     </div>
 
-    {#if entries.length > 0}
-      <div class="staged-box">
-        {#if folderName}
-          <div class="staged-folder mono">
-            {folderName}/ — {entries.length} file{entries.length === 1 ? '' : 's'} ({formatSize(totalStagedBytes)}) -> {folderName}.zip
-          </div>
-        {:else}
-          <ul class="staged-list">
-            {#each entries.slice(0, 6) as en, idx}
-              <li>
-                {#if en.thumbUrl}
-                  <img class="staged-thumb" src={en.thumbUrl} alt="" />
-                {/if}
-                <div class="staged-meta">
-                  <input
-                    bind:value={en.customName}
-                    type="text"
-                    aria-label="Filename"
-                    oninput={() => {
-                      en.path = en.customName.trim() || en.file.name;
-                    }}
-                  />
-                  <span class="mono">{formatSize(en.file.size)}</span>
-                </div>
-                <button
-                  type="button"
-                  class="icon-btn danger"
-                  onclick={() => removeEntry(idx)}
-                  aria-label="Remove file"
-                  title="Remove"
-                >
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                    <line x1="18" y1="6" x2="6" y2="18" />
-                    <line x1="6" y1="6" x2="18" y2="18" />
-                  </svg>
-                </button>
-              </li>
-            {/each}
-          </ul>
-          {#if entries.length > 6}
-            <div class="staged-more mono">+{entries.length - 6} more ({formatSize(totalStagedBytes)} total)</div>
-          {/if}
-          {#if entries.length > 1}
-            <label class="chk-row">
-              <input type="checkbox" bind:checked={groupAsBundle} />
-              <span>Group files in a single bundle card</span>
-            </label>
-          {/if}
-        {/if}
-        <button type="button" class="clear-btn" onclick={clearStaged}>Clear selection</button>
-      </div>
-    {/if}
-  {:else}
-    {#if mode === 'note'}
-      <div class="note-bar">
-        <div class="mode-tabs" role="group" aria-label="Markdown mode">
-          <button
-            type="button"
-            class:active={mdTab === 'write'}
-            onclick={() => switchMdTab('write')}
-          >
-            Write
+    <input
+      bind:value={title}
+      type="text"
+      maxlength="200"
+      placeholder="Title (optional)"
+      aria-label="Title"
+    />
+
+    {#if mode === 'file'}
+      <div
+        class="dropzone"
+        class:over={dragOver}
+        role="region"
+        aria-label="File upload dropzone"
+        ondragenter={(e) => {
+          e.preventDefault();
+          dragOver = true;
+        }}
+        ondragover={(e) => {
+          e.preventDefault();
+          dragOver = true;
+        }}
+        ondragleave={(e) => {
+          e.preventDefault();
+          dragOver = false;
+        }}
+        ondrop={async (e) => {
+          e.preventDefault(); // tells the page-wide drop handler that the files are taken
+          dragOver = false;
+          await handleDataTransfer(e.dataTransfer);
+        }}
+      >
+        <svg class="drop-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="17 8 12 3 7 8" />
+          <line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+        <span class="drop-hint">Drop files/folders or paste image (max {maxUploadMB} MB)</span>
+        <div class="pick-row">
+          <button type="button" onclick={() => fileInputEl?.click()}>
+            {!folderName && entries.length > 0 ? 'Add files' : 'Choose files'}
           </button>
-          <button
-            type="button"
-            class:active={mdTab === 'preview'}
-            onclick={() => switchMdTab('preview')}
-          >
-            Preview
+          <button type="button" onclick={() => dirInputEl?.click()}>
+            Choose folder
           </button>
         </div>
-        <span class="note-hint">GFM & `- [ ]` checklists</span>
-      </div>
-    {/if}
 
-    {#if mode === 'note' && mdTab === 'preview'}
-      <div class="md-preview md" use:enhanceMarkdown={{ html: mdHtml }}>
-        {#if renderingMd}
-          <span class="note-hint">Rendering...</span>
-        {:else if mdHtml}
-          {@html mdHtml}
-        {:else}
-          <span class="note-hint">Nothing to preview</span>
-        {/if}
+        <input
+          bind:this={fileInputEl}
+          type="file"
+          multiple
+          hidden
+          onchange={(e) => {
+            const list = (e.currentTarget as HTMLInputElement).files;
+            if (list?.length) stageFiles(Array.from(list));
+            (e.currentTarget as HTMLInputElement).value = '';
+          }}
+        />
+        <input
+          bind:this={dirInputEl}
+          type="file"
+          webkitdirectory
+          hidden
+          onchange={(e) => {
+            const list = Array.from((e.currentTarget as HTMLInputElement).files || []);
+            if (list.length) {
+              const root = list[0].webkitRelativePath.split('/')[0] || 'folder';
+              stageFolder(
+                root,
+                list.map((f) => ({ file: f, path: f.webkitRelativePath }))
+              );
+            }
+            (e.currentTarget as HTMLInputElement).value = '';
+          }}
+        />
       </div>
+
+      {#if entries.length > 0}
+        <div class="staged-box">
+          {#if folderName}
+            <div class="staged-folder mono">
+              {folderName}/ — {entries.length} file{entries.length === 1 ? '' : 's'} ({formatSize(totalStagedBytes)}) -> {folderName}.zip
+            </div>
+          {:else}
+            <ul class="staged-list">
+              {#each entries.slice(0, 6) as en, idx}
+                <li>
+                  {#if en.thumbUrl}
+                    <img class="staged-thumb" src={en.thumbUrl} alt="" />
+                  {/if}
+                  <div class="staged-meta">
+                    <input
+                      bind:value={en.customName}
+                      type="text"
+                      aria-label="Filename"
+                      oninput={() => {
+                        en.path = en.customName.trim() || en.file.name;
+                      }}
+                    />
+                    <span class="mono">{formatSize(en.file.size)}</span>
+                  </div>
+                  <button
+                    type="button"
+                    class="icon-btn danger"
+                    onclick={() => removeEntry(idx)}
+                    aria-label="Remove file"
+                    title="Remove"
+                  >
+                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="18" y1="6" x2="6" y2="18" />
+                      <line x1="6" y1="6" x2="18" y2="18" />
+                    </svg>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+            {#if entries.length > 6}
+              <div class="staged-more mono">+{entries.length - 6} more ({formatSize(totalStagedBytes)} total)</div>
+            {/if}
+            {#if entries.length > 1}
+              <label class="chk-row">
+                <input type="checkbox" bind:checked={groupAsBundle} />
+                <span>Group files in a single bundle card</span>
+              </label>
+            {/if}
+          {/if}
+          <button type="button" class="clear-btn" onclick={clearStaged}>Clear selection</button>
+        </div>
+      {/if}
     {:else}
-      <textarea
-        bind:value={body}
-        class="mono"
-        rows="6"
-        placeholder={placeholders[mode]}
-        aria-label="Content"
-        onkeydown={(e) => {
-          handleTabKey(e, (v) => (body = v));
-          if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-            e.preventDefault();
-            (e.currentTarget as HTMLTextAreaElement).form?.requestSubmit();
-          }
-        }}
-      ></textarea>
+      {#if mode === 'note'}
+        <div class="note-bar">
+          <div class="mode-tabs" role="group" aria-label="Markdown mode">
+            <button
+              type="button"
+              class:active={mdTab === 'write'}
+              onclick={() => switchMdTab('write')}
+            >
+              Write
+            </button>
+            <button
+              type="button"
+              class:active={mdTab === 'preview'}
+              onclick={() => switchMdTab('preview')}
+            >
+              Preview
+            </button>
+          </div>
+          <span class="note-hint">GFM & `- [ ]` checklists</span>
+        </div>
+      {/if}
+
+      {#if mode === 'note' && mdTab === 'preview'}
+        <div class="md-preview md" use:enhanceMarkdown={{ html: mdHtml }}>
+          {#if renderingMd}
+            <span class="note-hint">Rendering...</span>
+          {:else if mdHtml}
+            {@html mdHtml}
+          {:else}
+            <span class="note-hint">Nothing to preview</span>
+          {/if}
+        </div>
+      {:else}
+        <textarea
+          bind:value={body}
+          class="mono"
+          rows="6"
+          placeholder={placeholders[mode]}
+          aria-label="Content"
+          onkeydown={(e) => {
+            handleTabKey(e, (v) => (body = v));
+            if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+              e.preventDefault();
+              (e.currentTarget as HTMLTextAreaElement).form?.requestSubmit();
+            }
+          }}
+        ></textarea>
+      {/if}
     {/if}
-  {/if}
 
-  <input
-    bind:value={tags}
-    type="text"
-    maxlength="200"
-    placeholder="Tags (e.g. ssh, prod, homelab)"
-    aria-label="Tags"
-  />
+    <input
+      bind:value={tags}
+      type="text"
+      maxlength="200"
+      placeholder="Tags (e.g. ssh, prod, homelab)"
+      aria-label="Tags"
+    />
 
-  <div class="lifecycle-row">
-    <select bind:value={ttl} aria-label="Auto-expire TTL">
-      <option value="never">Never expire</option>
-      <option value="15m">Expire in 15m</option>
-      <option value="1h">Expire in 1h</option>
-      <option value="24h">Expire in 24h</option>
-      <option value="7d">Expire in 7d</option>
-    </select>
-    <label class="burn-toggle" class:active={burn}>
-      <input type="checkbox" bind:checked={burn} />
-      <span>Burn 1st read</span>
-    </label>
-  </div>
-
+    <div class="lifecycle-row">
+      <select bind:value={ttl} aria-label="Auto-expire TTL">
+        <option value="never">Never expire</option>
+        <option value="15m">Expire in 15m</option>
+        <option value="1h">Expire in 1h</option>
+        <option value="24h">Expire in 24h</option>
+        <option value="7d">Expire in 7d</option>
+      </select>
+      <label class="burn-toggle" class:active={burn}>
+        <input type="checkbox" bind:checked={burn} />
+        <span>Burn 1st read</span>
+      </label>
+    </div>
+  </fieldset>
   {#if saving}
     <div class="upload-box">
       <div class="upload-head">
@@ -590,12 +616,33 @@
     <div class="err-box" role="alert">{error}</div>
   {/if}
 
+  {#if onClose && status() === 'draft'}
+    <button
+      type="button"
+      class="clear-btn"
+      onclick={() => {
+        reset();
+        onClose();
+      }}
+    >
+      Discard draft
+    </button>
+  {/if}
   <button type="submit" class="btn-primary submit-btn" disabled={saving}>
     {saving ? 'Encrypting & saving...' : 'Save to stash'}
   </button>
 </form>
 
 <style>
+  .fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    margin: 0;
+    padding: 0;
+    border: none;
+  }
   .composer {
     display: flex;
     flex-direction: column;

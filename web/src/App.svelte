@@ -88,7 +88,10 @@
   let error = $state('');
   let updatedAt = $state('');
 
-  let composerOpen = $state(Boolean(shared.title || shared.body));
+  // The composer stays mounted while it holds a draft or an upload, even when it is not on screen.
+  const hasPrefill = Boolean(shared.title || shared.body);
+  let composerOpen = $state(hasPrefill);
+  let composerMounted = $state(hasPrefill);
 
   let deleteTarget = $state<VaultItem | null>(null);
   let deleting = $state(false);
@@ -107,7 +110,7 @@
         (composerOpen && authenticatedUser) ||
           deleteTarget ||
           burnConfirm ||
-          editTarget ||
+          (editTarget && authenticatedUser) ||
           qrTarget ||
           shareTarget ||
           vaultModalOpen ||
@@ -147,6 +150,7 @@
 
   let searchInputEl = $state<HTMLInputElement | null>(null);
   let composerRef = $state<ComposerForm | null>(null);
+  let editRef = $state<EditModal | null>(null);
   let collectionRef = $state<ItemCollection | null>(null);
 
   const filterTabs = $derived([
@@ -179,18 +183,50 @@
     localStorage.setItem('stash-view', mode);
   }
 
-  function handleUnauthorized() {
+  function openComposer() {
+    composerMounted = true;
+    composerOpen = true;
+  }
+
+  function discardComposer() {
+    composerOpen = false;
+    composerMounted = false;
+    prefill = { title: '', body: '' };
+  }
+
+  function closeComposer() {
+    const status = composerRef?.status() ?? 'empty';
+    if (status === 'empty') {
+      discardComposer();
+      return;
+    }
+    composerOpen = false;
+    notify(status === 'saving' ? 'Still saving in the background' : 'Draft kept. Open New to continue');
+  }
+
+  function showLogin() {
+    loadSeq++; // ignore responses that are still on their way
     authenticatedUser = null;
     items = [];
     deleteTarget = null;
     burnConfirm = null;
-    editTarget = null;
     qrTarget = null;
     shareTarget = null;
     vaultModalOpen = false;
     lightboxState = null;
-    composerOpen = false;
     headerMenuOpen = false;
+  }
+
+  /** The session ended on its own: ask to sign in again, but keep whatever was being written. */
+  function handleUnauthorized() {
+    const hasDraft = composerRef ? composerRef.status() !== 'empty' : false;
+    const hasEdit = editRef?.isDirty() ?? false;
+    if (!hasDraft) discardComposer();
+    if (!hasEdit) editTarget = null;
+    if (hasDraft || hasEdit) {
+      loginNotice = 'Your session has ended. Sign in to continue; your unsaved text is still here.';
+    }
+    showLogin();
   }
 
   function syncUrlState() {
@@ -271,6 +307,8 @@
   }
 
   async function handleLogout() {
+    const hasDraft = composerRef ? composerRef.status() !== 'empty' : false;
+    if (hasDraft && !window.confirm('Log out and discard your unsaved entry?')) return;
     try {
       await logout();
     } catch (err) {
@@ -279,7 +317,9 @@
       notify('Logout failed. You are still signed in');
       return;
     }
-    handleUnauthorized();
+    discardComposer();
+    editTarget = null;
+    showLogin();
     loginPassword = '';
   }
 
@@ -366,10 +406,8 @@
   }
 
   async function ensureComposerMounted(): Promise<ComposerForm | null> {
-    if (!composerOpen) {
-      composerOpen = true;
-      await tick();
-    }
+    openComposer();
+    await tick();
     return composerRef;
   }
 
@@ -395,7 +433,7 @@
       e.preventDefault();
       const files = pasted.map((f) => new File([f], makePasteFilename(f), { type: f.type }));
       const comp = await ensureComposerMounted();
-      comp?.stageFiles(files);
+      if (!comp?.stageFiles(files)) return;
       notify(files.length > 1 ? `Staged ${files.length} pasted files` : 'Staged pasted image');
     };
     document.addEventListener('paste', onPaste);
@@ -452,8 +490,7 @@
     if (e.defaultPrevented) return; // the composer's own drop area took the files
     e.preventDefault();
     const comp = await ensureComposerMounted();
-    await comp?.handleDataTransfer(e.dataTransfer);
-    notify('Staged dropped file(s)');
+    if (await comp?.handleDataTransfer(e.dataTransfer)) notify('Staged dropped file(s)');
   }}
   onkeydown={(e) => {
     if (e.key === 'Escape') {
@@ -469,8 +506,8 @@
         deleteTarget = null;
         return;
       }
-      if (editTarget) {
-        editTarget = null;
+      if (editTarget && authenticatedUser) {
+        editRef?.requestClose();
         return;
       }
       if (qrTarget) {
@@ -485,8 +522,8 @@
         vaultModalOpen = false;
         return;
       }
-      if (composerOpen) {
-        composerOpen = false;
+      if (composerOpen && authenticatedUser) {
+        closeComposer();
         return;
       }
       if (headerMenuOpen) {
@@ -504,7 +541,7 @@
         searchInputEl?.focus();
       } else if (e.key === 'n' || e.key === 'N') {
         e.preventDefault();
-        composerOpen = true;
+        openComposer();
       }
     }
   }}
@@ -542,7 +579,7 @@
         <button
           type="button"
           class="btn-primary new-btn desktop-only"
-          onclick={() => (composerOpen = true)}
+          onclick={openComposer}
           aria-label="New vault entry"
           title="New entry (N)"
         >
@@ -979,7 +1016,7 @@
         <button
           type="button"
           class="btn-primary mobile-fab"
-          onclick={() => (composerOpen = true)}
+          onclick={openComposer}
           aria-label="New vault entry"
           title="New entry"
         >
@@ -992,12 +1029,13 @@
     {/if}
   </main>
 
-  {#if composerOpen && authenticatedUser}
+  {#if composerMounted}
     <div
       class="modal-backdrop"
       role="presentation"
+      hidden={!composerOpen || !authenticatedUser}
       onclick={(e) => {
-        if (e.target === e.currentTarget) composerOpen = false;
+        if (e.target === e.currentTarget) closeComposer();
       }}
     >
       <div class="modal modal-wide" role="dialog" aria-modal="true" aria-label="New vault entry">
@@ -1013,7 +1051,7 @@
           }}
           onUnauthorized={handleUnauthorized}
           onNotify={notify}
-          onClose={() => (composerOpen = false)}
+          onClose={closeComposer}
         />
       </div>
     </div>
@@ -1087,7 +1125,9 @@
 
   {#if editTarget}
     <EditModal
+      bind:this={editRef}
       item={editTarget}
+      hidden={!authenticatedUser}
       onClose={() => (editTarget = null)}
       onSaved={() => {
         if (editTarget) collectionRef?.hideRevealed(editTarget.id);

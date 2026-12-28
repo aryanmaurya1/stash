@@ -15,9 +15,11 @@
     onClose: () => void;
     onSaved: () => void;
     onUnauthorized: () => void;
+    /** Keeps the dialog and its contents, but out of sight, while the user signs in again. */
+    hidden?: boolean;
   }
 
-  let { item, onClose, onSaved, onUnauthorized }: Props = $props();
+  let { item, onClose, onSaved, onUnauthorized, hidden = false }: Props = $props();
 
   const hasBody = $derived(item.type !== 'file' && item.type !== 'bundle');
 
@@ -32,11 +34,32 @@
   let saving = $state(false);
   let error = $state('');
 
+  let confirmingDiscard = $state(false);
+  const original = untrack(() => ({ title, tags }));
+  let originalBody = untrack(() => body);
+
+  export function isDirty(): boolean {
+    return (
+      title !== original.title || tags !== original.tags || ttl !== 'keep' || body !== originalBody
+    );
+  }
+
+  /** Closes the dialog, after asking if that would lose changes. */
+  export function requestClose() {
+    if (saving) return;
+    if (!isDirty()) {
+      onClose();
+      return;
+    }
+    confirmingDiscard = !confirmingDiscard;
+  }
+
   onMount(async () => {
     if (hasBody && !item.body) {
       loadingBody = true;
       try {
         body = await fetchItemBody(item.id, false);
+        originalBody = body;
       } catch (err) {
         if (err instanceof UnauthorizedError) {
           onUnauthorized();
@@ -100,8 +123,9 @@
 <div
   class="modal-backdrop"
   role="presentation"
+  {hidden}
   onclick={(e) => {
-    if (e.target === e.currentTarget) onClose();
+    if (e.target === e.currentTarget) requestClose();
   }}
 >
   <div class="modal modal-wide" role="dialog" aria-modal="true" aria-labelledby="edit-modal-title">
@@ -110,7 +134,7 @@
         <h2 id="edit-modal-title">Edit {item.type}</h2>
         <p class="modal-sub">{item.filename || item.title || `Item #${item.id}`}</p>
       </div>
-      <button type="button" class="icon-btn" onclick={onClose} aria-label="Close modal" title="Close">
+      <button type="button" class="icon-btn" onclick={requestClose} aria-label="Close modal" title="Close">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <line x1="18" y1="6" x2="6" y2="18" />
           <line x1="6" y1="6" x2="18" y2="18" />
@@ -200,17 +224,31 @@
         </label>
       </div>
 
-      <div class="modal-actions">
-        <button type="button" onclick={onClose}>Cancel</button>
-        <button type="submit" class="btn-primary" disabled={saving || loadingBody}>
-          {saving ? 'Saving...' : 'Save changes'}
-        </button>
-      </div>
+      {#if confirmingDiscard}
+        <div class="modal-actions" role="alert">
+          <span class="discard-ask">Discard your changes?</span>
+          <button type="button" onclick={() => (confirmingDiscard = false)}>Keep editing</button>
+          <button type="button" class="btn-danger" onclick={onClose}>Discard</button>
+        </div>
+      {:else}
+        <div class="modal-actions">
+          <button type="button" onclick={requestClose}>Cancel</button>
+          <button type="submit" class="btn-primary" disabled={saving || loadingBody}>
+            {saving ? 'Saving...' : 'Save changes'}
+          </button>
+        </div>
+      {/if}
     </form>
   </div>
 </div>
 
 <style>
+  .discard-ask {
+    margin-right: auto;
+    align-self: center;
+    font-size: 13px;
+    font-weight: 500;
+  }
   .err-box {
     color: var(--red);
     background: rgba(239, 68, 68, 0.12);

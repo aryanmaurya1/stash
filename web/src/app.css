@@ -253,6 +253,10 @@ a.btn-link.btn-danger {
   overscroll-behavior: contain;
 }
 
+.modal-backdrop[hidden] {
+  display: none;
+}
+
 .modal {
   width: 100%;
   max-width: 100%;
