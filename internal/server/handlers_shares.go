@@ -264,6 +264,9 @@ func (a *App) shareConsume(w http.ResponseWriter, r *http.Request) {
 		} else if sendErr != nil {
 			log.Println("share download:", sendErr)
 		}
+		if sendErr != nil {
+			abortTransfer()
+		}
 		return
 	}
 

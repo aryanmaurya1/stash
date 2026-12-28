@@ -21,6 +21,9 @@ type payload struct {
 
 func (a *App) openPayload(it *store.Item) (*payload, error) {
 	if it.Type == store.TypeBundle {
+		if err := a.store.CheckBundle(it); err != nil {
+			return nil, err
+		}
 		return &payload{it: it}, nil
 	}
 	rc, size, err := a.store.OpenFile(it)
@@ -65,6 +68,12 @@ func (a *App) sendPayload(w http.ResponseWriter, p *payload) error {
 		return err
 	}
 	return nil
+}
+
+// abortTransfer drops the connection after a download failed partway, so the client reports a failed
+// download instead of keeping a cut-off file. Call it last: it does not return.
+func abortTransfer() {
+	panic(http.ErrAbortHandler)
 }
 
 // finishBurn deletes a burn-after-read item once it was delivered in full, or keeps it if not.

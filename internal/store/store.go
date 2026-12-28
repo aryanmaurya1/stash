@@ -1,15 +1,14 @@
 package store
 
 import (
-	"archive/zip"
 	"bytes"
 	"database/sql"
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -36,6 +35,10 @@ type Store struct {
 
 	burnMu  sync.Mutex
 	burning map[int64]struct{} // burn-after-read items currently being delivered
+
+	backupMu sync.Mutex
+	backups  int      // backups being written right now
+	retired  []string // blobs deleted since then, parked in incomingDir until the last backup ends
 }
 
 // New opens or initializes the SQLite database and encrypted blobs directory inside dataDir,
@@ -220,62 +223,27 @@ func (s *Store) stopPurging() {
 // expired or orphaned share links, and expired sessions.
 func (s *Store) PurgeExpired() (int, error) {
 	now := time.Now().Unix()
-	rows, err := s.db.Query(`SELECT id, blob_name FROM items WHERE expires_at > 0 AND expires_at <= ?`, now)
+	rows, err := s.db.Query(`SELECT id FROM items WHERE expires_at > 0 AND expires_at <= ?`, now)
 	if err != nil {
 		return 0, err
 	}
-	type deadItem struct {
-		id   int64
-		blob string
-	}
-	var dead []deadItem
+	var dead []int64
 	for rows.Next() {
-		var d deadItem
-		if err := rows.Scan(&d.id, &d.blob); err == nil {
-			dead = append(dead, d)
+		var id int64
+		if err := rows.Scan(&id); err == nil {
+			dead = append(dead, id)
 		}
 	}
 	rows.Close()
 
-	for _, d := range dead {
-		s.removeBlobFiles(d.blob)
-		s.removeItemChildFiles(d.id)
-		_, _ = s.db.Exec(`DELETE FROM shares WHERE item_id=?`, d.id)
-		_, _ = s.db.Exec(`DELETE FROM items WHERE id=?`, d.id)
+	for _, id := range dead {
+		if err := s.Delete(id); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			log.Printf("remove expired item %d: %v", id, err)
+		}
 	}
 	_, _ = s.db.Exec(`DELETE FROM shares WHERE expires_at <= ? OR (max_views > 0 AND views >= max_views) OR item_id NOT IN (SELECT id FROM items)`, now)
 	_, _ = s.db.Exec(`DELETE FROM sessions WHERE expires_at <= ?`, now)
 	return len(dead), nil
-}
-
-func (s *Store) removeItemChildFiles(itemID int64) {
-	rows, err := s.db.Query(`SELECT blob_name FROM item_files WHERE item_id=?`, itemID)
-	if err == nil {
-		var blobs []string
-		for rows.Next() {
-			var b string
-			if rows.Scan(&b) == nil && b != "" {
-				blobs = append(blobs, b)
-			}
-		}
-		rows.Close()
-		for _, b := range blobs {
-			s.removeBlobFiles(b)
-		}
-	}
-	_, _ = s.db.Exec(`DELETE FROM item_files WHERE item_id=?`, itemID)
-}
-
-func (s *Store) removeBlobFiles(blobName string) {
-	if blobName == "" {
-		return
-	}
-	if p, err := s.blobPath(blobName); err == nil {
-		_ = os.Remove(p)
-	}
-	if tp, err := s.thumbPath(blobName); err == nil {
-		_ = os.Remove(tp)
-	}
 }
 
 // MigrateLegacy upgrades any pre-HKDF items or single-GCM blob files in place to the
@@ -476,57 +444,4 @@ func (s *Store) Stats() (VaultStats, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE expires_at > ?`, time.Now().Unix()).Scan(&st.ActiveSessions)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM shares WHERE expires_at > ?`, time.Now().Unix()).Scan(&st.ActiveShares)
 	return st, nil
-}
-
-// WriteEncryptedBackup streams a .zip backup containing an atomic SQLite snapshot (VACUUM INTO)
-// and all encrypted blob/thumbnail files. Everything the user typed or uploaded is encrypted; item types,
-// sizes, timestamps, and counts are readable without STASH_SECRET.
-func (s *Store) WriteEncryptedBackup(w io.Writer) error {
-	_, _ = s.PurgeExpired()
-	snapName := "backup-snap-" + strings.TrimSuffix(randomName(), ".bin") + ".db"
-	snapPath := filepath.Join(s.dataDir, snapName)
-	_ = os.Remove(snapPath)
-	defer os.Remove(snapPath)
-
-	escaped := strings.ReplaceAll(filepath.ToSlash(snapPath), "'", "''")
-	if _, err := s.db.Exec(fmt.Sprintf("VACUUM INTO '%s'", escaped)); err != nil {
-		return fmt.Errorf("sqlite snapshot: %w", err)
-	}
-
-	zw := zip.NewWriter(w)
-	now := time.Now().UTC()
-
-	addDiskFile := func(diskPath, zipName string, method uint16) error {
-		f, err := os.Open(diskPath)
-		if err != nil {
-			return err
-		}
-		defer f.Close()
-		dst, err := zw.CreateHeader(&zip.FileHeader{Name: zipName, Method: method, Modified: now})
-		if err != nil {
-			return err
-		}
-		_, err = io.Copy(dst, f)
-		return err
-	}
-
-	if err := addDiskFile(snapPath, "stash.db", zip.Deflate); err != nil {
-		zw.Close()
-		return err
-	}
-	entries, err := os.ReadDir(s.blobDir)
-	if err != nil {
-		zw.Close()
-		return err
-	}
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
-		}
-		if err := addDiskFile(filepath.Join(s.blobDir, e.Name()), "blobs/"+e.Name(), zip.Store); err != nil {
-			zw.Close()
-			return err
-		}
-	}
-	return zw.Close()
 }

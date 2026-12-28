@@ -295,7 +295,20 @@ func zipMethodForFile(filename string) uint16 {
 	}
 }
 
-// WriteBundleZip streams all encrypted files in a bundle item as a .zip archive directly to w.
+// CheckBundle reports whether every file of a bundle can be opened, before anything is sent.
+func (s *Store) CheckBundle(it *Item) error {
+	for _, bf := range it.Files {
+		rc, _, err := s.OpenBlob(bf.BlobName)
+		if err != nil {
+			return fmt.Errorf("bundle file %d: %w", bf.ID, err)
+		}
+		_ = rc.Close()
+	}
+	return nil
+}
+
+// WriteBundleZip decrypts all files in a bundle item and streams them as a .zip archive to w. On error
+// the archive is left without its closing directory, so a partial one cannot pass for complete.
 func (s *Store) WriteBundleZip(w io.Writer, it *Item) error {
 	if it == nil || it.Type != TypeBundle {
 		return errors.New("not a bundle")
@@ -309,7 +322,6 @@ func (s *Store) WriteBundleZip(w io.Writer, it *Item) error {
 	for _, bf := range it.Files {
 		rc, _, err := s.OpenBlob(bf.BlobName)
 		if err != nil {
-			_ = zw.Close()
 			return err
 		}
 		entryName := uniqueZipEntryName(seen, SanitizeFilename(bf.Filename))
@@ -323,7 +335,6 @@ func (s *Store) WriteBundleZip(w io.Writer, it *Item) error {
 		}
 		_ = rc.Close()
 		if err != nil {
-			_ = zw.Close()
 			return err
 		}
 	}

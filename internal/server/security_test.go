@@ -91,6 +91,18 @@ func (d *droppedConn) Write(p []byte) (int, error) {
 	return d.ResponseRecorder.Write(p)
 }
 
+// serveDropped handles r on a connection that breaks, and fails the test unless the handler drops the
+// connection too. Otherwise the client could take a cut-off file for a complete one.
+func serveDropped(t *testing.T, srv http.Handler, conn http.ResponseWriter, r *http.Request) {
+	t.Helper()
+	defer func() {
+		if p := recover(); p != http.ErrAbortHandler {
+			t.Errorf("incomplete transfer ended with %v, want http.ErrAbortHandler", p)
+		}
+	}()
+	srv.ServeHTTP(conn, r)
+}
+
 func TestBurnItemsSurviveCrossSiteRequests(t *testing.T) {
 	a, _ := testApp(t)
 	srv := a.Routes()
@@ -201,7 +213,7 @@ func TestBurnFileIsExclusiveAndKeptWhenInterrupted(t *testing.T) {
 	r := httptest.NewRequest("POST", path, nil)
 	r.Header.Set("Origin", "http://example.com")
 	r.AddCookie(c)
-	srv.ServeHTTP(conn, r)
+	serveDropped(t, srv, conn, r)
 
 	if during != http.StatusConflict || shareDuring != http.StatusConflict {
 		t.Fatalf("second reader during a transfer: item=%d share=%d, want 409", during, shareDuring)
@@ -227,7 +239,7 @@ func TestInterruptedShareSpendsViewButKeepsBurnItem(t *testing.T) {
 	tok := addShare(t, a, id, 1)
 
 	conn := &droppedConn{ResponseRecorder: httptest.NewRecorder(), limit: 100000}
-	srv.ServeHTTP(conn, httptest.NewRequest("POST", "/s/"+tok, nil))
+	serveDropped(t, srv, conn, httptest.NewRequest("POST", "/s/"+tok, nil))
 	if w := do(srv, nil, "POST", "/s/"+tok, nil, ""); w.Code != http.StatusNotFound {
 		t.Fatalf("one-time link worked again after an aborted download: %d", w.Code)
 	}

@@ -674,15 +674,54 @@ func (s *Store) TogglePin(id int64) error {
 	return nil
 }
 
-// Delete removes item id, its share links, and all associated encrypted blobs and thumbnails.
+// Delete removes item id, its share links, and all associated encrypted blobs and thumbnails. It does
+// not decrypt anything, so damaged items can be deleted too.
 func (s *Store) Delete(id int64) error {
-	it, err := s.Get(id)
+	blobs, err := s.deleteRows(id)
 	if err != nil {
 		return err
 	}
-	s.removeBlobFiles(it.BlobName)
-	s.removeItemChildFiles(id)
-	_, _ = s.db.Exec(`DELETE FROM shares WHERE item_id=?`, id)
-	_, err = s.db.Exec(`DELETE FROM items WHERE id=?`, id)
-	return err
+	// The rows go first: a backup that starts now never lists an item whose files are already gone.
+	for _, b := range blobs {
+		s.removeBlobFiles(b)
+	}
+	return nil
+}
+
+// deleteRows deletes every database row of item id and returns the names of its blobs.
+func (s *Store) deleteRows(id int64) ([]string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var blob string
+	if err := tx.QueryRow(`SELECT blob_name FROM items WHERE id=?`, id).Scan(&blob); err != nil {
+		return nil, err
+	}
+	blobs := []string{blob}
+	rows, err := tx.Query(`SELECT blob_name FROM item_files WHERE item_id=?`, id)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if err := rows.Scan(&blob); err != nil {
+			return nil, err
+		}
+		blobs = append(blobs, blob)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for _, q := range []string{
+		`DELETE FROM shares WHERE item_id=?`,
+		`DELETE FROM item_files WHERE item_id=?`,
+		`DELETE FROM items WHERE id=?`,
+	} {
+		if _, err := tx.Exec(q, id); err != nil {
+			return nil, err
+		}
+	}
+	return blobs, tx.Commit()
 }

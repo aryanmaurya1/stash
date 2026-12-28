@@ -1,6 +1,7 @@
 package server
 
 import (
+	"io"
 	"log"
 	"mime"
 	"net/http"
@@ -73,7 +74,27 @@ func (a *App) downloadBackup(w http.ResponseWriter, r *http.Request) {
 	fname := "stash-encrypted-backup-" + time.Now().UTC().Format("20060102-150405") + ".zip"
 	w.Header().Set("Content-Type", "application/zip")
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": fname}))
-	if err := a.store.WriteEncryptedBackup(w); err != nil {
-		log.Println("backup:", err)
+	out := &countingWriter{w: w}
+	err := a.store.WriteEncryptedBackup(out)
+	if err == nil {
+		return
 	}
+	log.Println("backup:", err)
+	if out.n > 0 {
+		abortTransfer()
+	}
+	w.Header().Del("Content-Disposition")
+	http.Error(w, "backup failed", http.StatusInternalServerError)
+}
+
+// countingWriter counts what was written, to tell whether an error response can still be sent.
+type countingWriter struct {
+	w io.Writer
+	n int64
+}
+
+func (c *countingWriter) Write(p []byte) (int, error) {
+	n, err := c.w.Write(p)
+	c.n += int64(n)
+	return n, err
 }

@@ -236,6 +236,7 @@ func (a *App) download(w http.ResponseWriter, r *http.Request) {
 	defer p.close()
 	if err := a.sendPayload(w, p); err != nil {
 		log.Println("download:", err)
+		abortTransfer()
 	}
 }
 
@@ -256,6 +257,9 @@ func (a *App) burnDownload(w http.ResponseWriter, r *http.Request) {
 	sendErr := a.sendPayload(w, p)
 	p.close()
 	finishBurn(burn, sendErr)
+	if sendErr != nil {
+		abortTransfer()
+	}
 }
 
 func (a *App) serveBlobPreview(w http.ResponseWriter, r *http.Request, blobName, filename string, modTime time.Time) {
