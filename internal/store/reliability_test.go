@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -238,6 +240,31 @@ func TestDeleteAndExpiryRemoveEverything(t *testing.T) {
 		if files := countFiles(t, filepath.Join(dir, "blobs")); rows != 0 || files != 0 {
 			t.Errorf("%s left %d rows and %d files", name, rows, files)
 		}
+	}
+}
+
+func TestParallelTogglesAreAllSaved(t *testing.T) {
+	st := mustOpen(t, t.TempDir(), testSecret)
+	id, _ := st.AddText(TypeNote, "n", strings.Repeat("- [ ] task\n", 20))
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Go(func() {
+			if err := st.ToggleTask(id, i); err != nil {
+				t.Error(err)
+			}
+		})
+	}
+	wg.Wait()
+	it, _ := st.Get(id)
+	if n := strings.Count(it.Body, "[x]"); n != 20 {
+		t.Fatalf("%d of 20 parallel toggles were saved", n)
+	}
+	if err := st.ToggleTask(id, 20); err == nil {
+		t.Error("toggled a checkbox that does not exist")
+	}
+	snippet, _ := st.AddText(TypeSnippet, "s", "- [ ] a")
+	if err := st.ToggleTask(snippet, 0); err == nil {
+		t.Error("toggled a checkbox in a snippet, which is not rendered")
 	}
 }
 

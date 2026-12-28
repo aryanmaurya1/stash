@@ -5,16 +5,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
-	stdhtml "html"
 	"io/fs"
 	"log"
 	"net/http"
 	"strings"
 	"time"
-
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/extension"
-	gmhtml "github.com/yuin/goldmark/renderer/html"
 
 	"stash/internal/auth"
 	"stash/internal/crypto"
@@ -214,20 +209,6 @@ func (a *App) baseURL(r *http.Request) string {
 		scheme = "https"
 	}
 	return scheme + "://" + r.Host
-}
-
-var markdown = goldmark.New(
-	goldmark.WithExtensions(extension.GFM),
-	goldmark.WithRendererOptions(gmhtml.WithHardWraps()), // raw HTML is escaped, unsafe URLs are filtered
-)
-
-// renderMarkdown converts GFM note text to safe HTML. Raw HTML in the input is escaped by goldmark.
-func renderMarkdown(s string) string {
-	var b bytes.Buffer
-	if err := markdown.Convert([]byte(s), &b); err != nil {
-		return stdhtml.EscapeString(s)
-	}
-	return b.String()
 }
 
 func ttlLeft(t time.Time) string {

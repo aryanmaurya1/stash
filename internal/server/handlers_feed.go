@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"stash/internal/markdown"
 	"stash/internal/media"
 	"stash/internal/qr"
 	"stash/internal/store"
@@ -94,7 +95,7 @@ func toAPIVaultItem(it *store.Item) apiVaultItem {
 			out.QRFits = len(it.Body) <= qr.MaxBytes
 		case store.TypeNote:
 			out.Body = it.Body
-			out.HTML = renderMarkdown(it.Body)
+			out.HTML = markdown.Render(it.Body)
 			out.QRFits = len(it.Body) <= qr.MaxBytes
 		case store.TypeSecret:
 			// Never include secret plaintext in list responses; fetched on demand via /body.
@@ -252,7 +253,7 @@ func (a *App) previewMarkdown(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, renderMarkdown(r.FormValue("body")))
+	_, _ = io.WriteString(w, markdown.Render(r.FormValue("body")))
 }
 
 func (a *App) pwaShareTarget(w http.ResponseWriter, r *http.Request) {

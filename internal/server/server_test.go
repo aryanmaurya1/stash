@@ -325,16 +325,6 @@ func TestFolderUpload(t *testing.T) {
 	}
 }
 
-func TestMarkdownNote(t *testing.T) {
-	out := renderMarkdown("# Hi\n\n```\nfunc a() {\n    indented\n}\n```\n\n<script>alert(1)</script>\n\n[x](javascript:alert(1))")
-	if !strings.Contains(out, "<h1>Hi</h1>") || !strings.Contains(out, "    indented") {
-		t.Fatal(out)
-	}
-	if strings.Contains(out, "<script>") || strings.Contains(out, `href="javascript:`) {
-		t.Fatal("unsafe output", out)
-	}
-}
-
 func TestEditAndPreview(t *testing.T) {
 	a, _ := testApp(t)
 	srv := a.Routes()

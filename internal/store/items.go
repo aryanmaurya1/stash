@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"regexp"
 	"sort"
 	"strings"
 	"time"
 
 	"stash/internal/crypto"
+	"stash/internal/markdown"
 	"stash/internal/media"
 )
 
@@ -571,10 +571,18 @@ func (s *Store) Update(id int64, title, body string) error {
 
 // UpdateOpts updates an item's title, body (for text items), tags, expiry, and burn settings.
 func (s *Store) UpdateOpts(id int64, title, body string, opts EditOpts) error {
+	s.editMu.Lock()
+	defer s.editMu.Unlock()
 	it, err := s.Get(id)
 	if err != nil {
 		return err
 	}
+	return s.update(it, title, body, opts)
+}
+
+// update writes changes to it, which the caller loaded while holding editMu.
+func (s *Store) update(it *Item, title, body string, opts EditOpts) error {
+	id := it.ID
 	tags := it.Tags
 	if opts.HasTags {
 		tags = opts.Tags
@@ -611,16 +619,10 @@ func (s *Store) UpdateOpts(id int64, title, body string, opts EditOpts) error {
 	return err
 }
 
-var (
-	fenceLineRe = regexp.MustCompile("(?m)^\\s*(```|~~~)")
-	taskLineRe  = regexp.MustCompile(`^(\s*(?:[-+*]|\d+[.)])\s+\[)([ xX])(\](?:\s+.*|$))`)
-)
-
-// ToggleTask toggles the taskIdx-th GFM task-list checkbox (- [ ] / - [x]) outside fenced code blocks in a Note.
+// ToggleTask flips the taskIdx-th checkbox of a note, counted the way the rendered note shows them.
 func (s *Store) ToggleTask(id int64, taskIdx int) error {
-	if taskIdx < 0 {
-		return errors.New("invalid task index")
-	}
+	s.editMu.Lock()
+	defer s.editMu.Unlock()
 	it, err := s.Get(id)
 	if err != nil {
 		return err
@@ -628,42 +630,11 @@ func (s *Store) ToggleTask(id int64, taskIdx int) error {
 	if it.Type != TypeNote {
 		return errors.New("not a note")
 	}
-	lines := strings.Split(it.Body, "\n")
-	inFence := false
-	cur := 0
-	toggled := false
-	for i, line := range lines {
-		trimmed := strings.TrimRight(line, "\r")
-		hasCR := strings.HasSuffix(line, "\r")
-		if fenceLineRe.MatchString(trimmed) {
-			inFence = !inFence
-			continue
-		}
-		if inFence {
-			continue
-		}
-		if m := taskLineRe.FindStringSubmatch(trimmed); m != nil {
-			if cur == taskIdx {
-				nextMark := "x"
-				if m[2] == "x" || m[2] == "X" {
-					nextMark = " "
-				}
-				rebuilt := m[1] + nextMark + m[3]
-				if hasCR {
-					rebuilt += "\r"
-				}
-				lines[i] = rebuilt
-				toggled = true
-				break
-			}
-			cur++
-		}
-	}
-	if !toggled {
+	body, ok := markdown.ToggleTask(it.Body, taskIdx)
+	if !ok {
 		return errors.New("task checkbox not found")
 	}
-	newBody := strings.Join(lines, "\n")
-	return s.Update(id, it.Title, newBody)
+	return s.update(it, it.Title, body, EditOpts{})
 }
 
 // TogglePin flips the pinned state of item id.

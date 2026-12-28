@@ -33,6 +33,8 @@ type Store struct {
 	stopOnce  sync.Once
 	stopPurge chan struct{}
 
+	editMu sync.Mutex // held while an item is read, changed, and written back
+
 	burnMu  sync.Mutex
 	burning map[int64]struct{} // burn-after-read items currently being delivered
 

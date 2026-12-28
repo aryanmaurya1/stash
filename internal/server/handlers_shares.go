@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"stash/internal/auth"
+	"stash/internal/markdown"
 	"stash/internal/qr"
 	"stash/internal/store"
 )
@@ -193,7 +194,7 @@ func (a *App) apiShareConsume(w http.ResponseWriter, r *http.Request) {
 	remaining := o.remaining()
 	var htmlOut string
 	if it.Type == store.TypeNote {
-		htmlOut = renderMarkdown(it.Body)
+		htmlOut = markdown.Render(it.Body)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"type":      it.Type,
