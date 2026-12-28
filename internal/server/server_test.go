@@ -574,13 +574,13 @@ func TestTTLExpirationAndBurnAfterRead(t *testing.T) {
 	burnID := strconv.FormatInt(items[0].ID, 10)
 
 	if w := do(srv, c, "GET", "/api/items/"+burnID+"/body", nil, ""); w.Code != http.StatusConflict {
-		t.Fatalf("expected 409 without ?burn=1, got %d", w.Code)
+		t.Fatalf("expected 409 for GET on burn item, got %d", w.Code)
 	}
-	bw := do(srv, c, "GET", "/api/items/"+burnID+"/body?burn=1", nil, "")
+	bw := do(srv, c, "POST", "/api/items/"+burnID+"/body", nil, "")
 	if bw.Code != 200 || bw.Body.String() != "BURN-PAYLOAD-777" || bw.Header().Get("X-Stash-Burned") != "1" {
 		t.Fatalf("burn body read failed: code=%d body=%q", bw.Code, bw.Body.String())
 	}
-	if w := do(srv, c, "GET", "/api/items/"+burnID+"/body?burn=1", nil, ""); w.Code != 404 {
+	if w := do(srv, c, "POST", "/api/items/"+burnID+"/body", nil, ""); w.Code != 404 {
 		t.Fatalf("expected 404 after burn, got %d", w.Code)
 	}
 
@@ -593,11 +593,11 @@ func TestTTLExpirationAndBurnAfterRead(t *testing.T) {
 	if w := do(srv, c, "GET", "/api/items/"+fID+"/preview", nil, ""); w.Code != 404 {
 		t.Fatalf("burn file should block preview, got %d", w.Code)
 	}
-	dw := do(srv, c, "GET", "/api/items/"+fID+"/download", nil, "")
+	dw := do(srv, c, "POST", "/api/items/"+fID+"/download", nil, "")
 	if dw.Code != 200 || dw.Body.String() != "SSH-PRIVATE-BURN-KEY" {
 		t.Fatalf("burn file download failed: %d", dw.Code)
 	}
-	if w := do(srv, c, "GET", "/api/items/"+fID+"/download", nil, ""); w.Code != 404 {
+	if w := do(srv, c, "POST", "/api/items/"+fID+"/download", nil, ""); w.Code != 404 {
 		t.Fatalf("expected 404 on second download of burned file, got %d", w.Code)
 	}
 	if blobs, _ := os.ReadDir(filepath.Join(dir, "blobs")); len(blobs) != 0 {
@@ -1096,11 +1096,11 @@ func TestBundleCardLifecycle(t *testing.T) {
 	if peek := do(srv, c, "GET", "/api/items/"+burnIDStr+"/files/"+strconv.FormatInt(burnIt.Files[0].ID, 10)+"/download", nil, ""); peek.Code != 404 {
 		t.Fatalf("burn bundle per-file peek should 404, got %d", peek.Code)
 	}
-	burnDL := do(srv, c, "GET", "/api/items/"+burnIDStr+"/download", nil, "")
+	burnDL := do(srv, c, "POST", "/api/items/"+burnIDStr+"/download", nil, "")
 	if burnDL.Code != 200 || burnDL.Header().Get("X-Stash-Burned") != "1" {
 		t.Fatalf("burn bundle download failed: %d", burnDL.Code)
 	}
-	if after := do(srv, c, "GET", "/api/items/"+burnIDStr+"/download", nil, ""); after.Code != 404 {
+	if after := do(srv, c, "POST", "/api/items/"+burnIDStr+"/download", nil, ""); after.Code != 404 {
 		t.Fatalf("expected 404 after burn download, got %d", after.Code)
 	}
 	blobs, _ = os.ReadDir(filepath.Join(dir, "blobs"))

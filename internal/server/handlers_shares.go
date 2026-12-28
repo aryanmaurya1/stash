@@ -5,12 +5,12 @@ import (
 	"errors"
 	"io"
 	"log"
-	"mime"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"stash/internal/auth"
 	"stash/internal/qr"
 	"stash/internal/store"
 )
@@ -50,14 +50,44 @@ func (a *App) createShare(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+var errTooManyLookups = errors.New("too many share lookups")
+
+// inspectShare looks up a share token without using a view, limiting how many wrong tokens one
+// client may try.
+func (a *App) inspectShare(r *http.Request) (*store.Share, *store.Item, error) {
+	found, ok := a.auth.ReserveShareLookup(r)
+	if !ok {
+		return nil, nil, errTooManyLookups
+	}
+	sh, it, err := a.store.InspectShare(r.PathValue("token"))
+	if err != nil {
+		return nil, nil, err
+	}
+	found()
+	return sh, it, nil
+}
+
+// shareErrorStatus maps a share lookup or consume failure to an HTTP status and message.
+func shareErrorStatus(err error) (int, string) {
+	switch {
+	case errors.Is(err, errTooManyLookups):
+		return http.StatusTooManyRequests, auth.TooManyAttempts
+	case errors.Is(err, store.ErrBurnInProgress):
+		return http.StatusConflict, err.Error()
+	case errors.Is(err, sql.ErrNoRows):
+		return http.StatusNotFound, "share link expired or invalid"
+	default:
+		log.Println("share:", err)
+		return http.StatusInternalServerError, "internal error"
+	}
+}
+
 func (a *App) apiShareInspect(w http.ResponseWriter, r *http.Request) {
 	tok := r.PathValue("token")
-	sh, it, err := a.store.InspectShare(tok)
+	sh, it, err := a.inspectShare(r)
 	if err != nil {
-		writeJSON(w, http.StatusNotFound, map[string]any{
-			"expired": true,
-			"error":   "share link expired or invalid",
-		})
+		status, msg := shareErrorStatus(err)
+		writeJSON(w, status, map[string]any{"expired": status == http.StatusNotFound, "error": msg})
 		return
 	}
 	remaining := 0
@@ -85,28 +115,82 @@ func (a *App) apiShareInspect(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *App) apiShareConsume(w http.ResponseWriter, r *http.Request) {
-	tok := r.PathValue("token")
-	sh, it, err := a.store.ConsumeShare(tok)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			writeJSON(w, http.StatusNotFound, map[string]string{"error": "share link expired or exhausted"})
-			return
+// openedShare is a share whose view has been spent and whose item is ready to deliver.
+type openedShare struct {
+	share   *store.Share
+	item    *store.Item
+	burn    *store.Burn // non-nil for burn-after-read items
+	payload *payload    // non-nil for files and bundles
+}
+
+func (o *openedShare) remaining() int {
+	if o.share.MaxViews <= 0 {
+		return 0
+	}
+	return max(0, o.share.MaxViews-o.share.Views)
+}
+
+func (o *openedShare) release() {
+	if o.payload != nil {
+		o.payload.close()
+	}
+	if o.burn != nil {
+		o.burn.Abort()
+	}
+}
+
+// openShare claims and opens the shared item first and spends a view last, so a request that cannot
+// be served never uses up the link. The caller must call release.
+func (a *App) openShare(r *http.Request, it *store.Item) (_ *openedShare, err error) {
+	o := &openedShare{item: it}
+	defer func() {
+		if err != nil {
+			o.release()
 		}
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+	}()
+	if it.BurnAfterRead {
+		if o.item, o.burn, err = a.store.BeginBurn(it.ID); err != nil {
+			return nil, err
+		}
+	}
+	if it.Type == store.TypeFile || it.Type == store.TypeBundle {
+		if o.payload, err = a.openPayload(o.item); err != nil {
+			return nil, err
+		}
+	}
+	if o.share, _, err = a.store.ConsumeShare(r.PathValue("token")); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func (a *App) apiShareConsume(w http.ResponseWriter, r *http.Request) {
+	_, it, err := a.inspectShare(r)
+	if err != nil {
+		status, msg := shareErrorStatus(err)
+		writeJSON(w, status, map[string]string{"error": msg})
 		return
 	}
 	if it.Type == store.TypeFile || it.Type == store.TypeBundle {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "use POST /s/{token} for file downloads"})
 		return
 	}
-	if it.BurnAfterRead {
-		_ = a.store.Delete(it.ID)
+	o, err := a.openShare(r, it)
+	if err != nil {
+		status, msg := shareErrorStatus(err)
+		writeJSON(w, status, map[string]string{"error": msg})
+		return
 	}
-	remaining := 0
-	if sh.MaxViews > 0 {
-		remaining = max(0, sh.MaxViews-sh.Views)
+	defer o.release()
+	if o.burn != nil {
+		if err := o.burn.Commit(); err != nil {
+			log.Println("burn shared item:", err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "internal error"})
+			return
+		}
 	}
+	it = o.item
+	remaining := o.remaining()
 	var htmlOut string
 	if it.Type == store.TypeNote {
 		htmlOut = renderMarkdown(it.Body)
@@ -124,8 +208,9 @@ func (a *App) apiShareConsume(w http.ResponseWriter, r *http.Request) {
 func (a *App) shareLanding(w http.ResponseWriter, r *http.Request) {
 	tok := r.PathValue("token")
 	if r.URL.Query().Get("qr") == "1" {
-		if _, _, err := a.store.InspectShare(tok); err != nil {
-			http.NotFound(w, r)
+		if _, _, err := a.inspectShare(r); err != nil {
+			status, msg := shareErrorStatus(err)
+			http.Error(w, msg, status)
 			return
 		}
 		svg, err := qr.RenderSVG([]byte(a.baseURL(r) + "/s/" + tok))
@@ -138,73 +223,67 @@ func (a *App) shareLanding(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	if _, _, err := a.store.InspectShare(tok); err != nil {
-		w.WriteHeader(http.StatusNotFound)
+	if _, _, err := a.inspectShare(r); err != nil {
+		status, _ := shareErrorStatus(err)
+		w.WriteHeader(status)
 	}
 	_, _ = w.Write(a.shareHTML)
 }
 
 func (a *App) shareConsume(w http.ResponseWriter, r *http.Request) {
-	tok := r.PathValue("token")
-	sh, it, err := a.store.ConsumeShare(tok)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+	fail := func(err error) {
+		status, msg := shareErrorStatus(err)
+		if status == http.StatusNotFound {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			w.WriteHeader(http.StatusNotFound)
+			w.WriteHeader(status)
 			_, _ = w.Write(a.shareHTML)
 			return
 		}
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		http.Error(w, msg, status)
+	}
+	_, it, err := a.inspectShare(r)
+	if err != nil {
+		fail(err)
+		return
+	}
+	o, err := a.openShare(r, it)
+	if err != nil {
+		fail(err)
+		return
+	}
+	defer o.release()
+	it = o.item
+
+	if o.payload != nil {
+		// The view stays spent even if the recipient disconnects, otherwise a one-time link could be
+		// read repeatedly by aborting early. The burn item itself is kept so the owner can re-share it.
+		sendErr := a.sendPayload(w, o.payload)
+		o.payload.close()
+		if o.burn != nil {
+			finishBurn(o.burn, sendErr)
+		} else if sendErr != nil {
+			log.Println("share download:", sendErr)
+		}
 		return
 	}
 
-	if it.Type == store.TypeBundle {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": bundleZipFilename(it)}))
-		if err := a.store.WriteBundleZip(w, it); err != nil {
-			log.Println("share bundle zip:", err)
+	if o.burn != nil {
+		if err := o.burn.Commit(); err != nil {
+			log.Println("burn shared item:", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
 			return
 		}
-		if it.BurnAfterRead {
-			_ = a.store.Delete(it.ID)
-		}
-		return
-	}
-
-	if it.Type == store.TypeFile {
-		rc, size, err := a.store.OpenFile(it)
-		if err != nil {
-			http.Error(w, "file unavailable", http.StatusInternalServerError)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Filename}))
-		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-		_, _ = io.Copy(w, rc)
-		_ = rc.Close()
-		if it.BurnAfterRead {
-			_ = a.store.Delete(it.ID)
-		}
-		return
-	}
-
-	if it.BurnAfterRead {
-		_ = a.store.Delete(it.ID)
 	}
 	if r.URL.Query().Get("raw") == "1" || strings.HasPrefix(r.Header.Get("Accept"), "text/plain") {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 		_, _ = io.WriteString(w, it.Body)
 		return
 	}
-	remaining := 0
-	if sh.MaxViews > 0 {
-		remaining = max(0, sh.MaxViews-sh.Views)
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"type":      it.Type,
 		"title":     it.Title,
 		"body":      it.Body,
-		"remaining": remaining,
+		"remaining": o.remaining(),
 		"burned":    it.BurnAfterRead,
 	})
 }

@@ -110,7 +110,9 @@
     {:else if !info || info.expired}
       <div class="expired-box">
         <strong>Share unavailable</strong>
-        <p class="muted-text">This share link has expired, reached its view limit, or been revoked.</p>
+        <p class="muted-text">
+          {error || 'This share link has expired, reached its view limit, or been revoked.'}
+        </p>
       </div>
     {:else if revealed}
       <div class="badges-row">

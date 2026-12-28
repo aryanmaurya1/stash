@@ -216,6 +216,7 @@ func (a *App) item(w http.ResponseWriter, r *http.Request) *store.Item {
 }
 
 // itemBody returns the decrypted plaintext body for text items (including secrets) on demand.
+// Burn-after-read items are refused: a GET can be triggered by a link on another site.
 func (a *App) itemBody(w http.ResponseWriter, r *http.Request) {
 	it := a.item(w, r)
 	if it == nil {
@@ -226,16 +227,55 @@ func (a *App) itemBody(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if it.BurnAfterRead {
-		if r.URL.Query().Get("burn") != "1" && r.Header.Get("X-Stash-Burn") != "1" {
-			http.Error(w, "burn confirmation required (?burn=1)", http.StatusConflict)
-			return
-		}
-		_ = a.store.Delete(it.ID)
-		w.Header().Set("X-Stash-Burned", "1")
+		http.Error(w, "burn-after-read item: use POST to read and destroy it", http.StatusConflict)
+		return
 	}
+	writeItemBody(w, it)
+}
+
+func writeItemBody(w http.ResponseWriter, it *store.Item) {
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
 	_, _ = io.WriteString(w, it.Body)
+}
+
+// beginItemBurn claims the burn-after-read item in the request path, writing the error response itself.
+func (a *App) beginItemBurn(w http.ResponseWriter, r *http.Request, wantFile bool) (*store.Item, *store.Burn) {
+	it := a.item(w, r)
+	if it == nil {
+		return nil, nil
+	}
+	if isFile := it.Type == store.TypeFile || it.Type == store.TypeBundle; isFile != wantFile {
+		http.NotFound(w, r)
+		return nil, nil
+	}
+	if !it.BurnAfterRead {
+		http.Error(w, "not a burn-after-read item", http.StatusConflict)
+		return nil, nil
+	}
+	it, burn, err := a.store.BeginBurn(it.ID)
+	if err != nil {
+		status, msg := burnErrorStatus(err)
+		http.Error(w, msg, status)
+		return nil, nil
+	}
+	return it, burn
+}
+
+// burnItemBody deletes a burn-after-read text item and returns its plaintext to exactly one caller.
+func (a *App) burnItemBody(w http.ResponseWriter, r *http.Request) {
+	it, burn := a.beginItemBurn(w, r, false)
+	if burn == nil {
+		return
+	}
+	defer burn.Abort()
+	if err := burn.Commit(); err != nil {
+		log.Println("burn item:", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("X-Stash-Burned", "1")
+	writeItemBody(w, it)
 }
 
 func bundleZipFilename(it *store.Item) string {
@@ -254,42 +294,43 @@ func (a *App) download(w http.ResponseWriter, r *http.Request) {
 	if it == nil {
 		return
 	}
-	if it.Type == store.TypeBundle {
-		w.Header().Set("Content-Type", "application/zip")
-		w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": bundleZipFilename(it)}))
-		if it.BurnAfterRead {
-			w.Header().Set("X-Stash-Burned", "1")
-		}
-		if err := a.store.WriteBundleZip(w, it); err != nil {
-			log.Println("bundle zip:", err)
-			return
-		}
-		if it.BurnAfterRead {
-			_ = a.store.Delete(it.ID)
-		}
-		return
-	}
-	if it.Type != store.TypeFile {
+	if it.Type != store.TypeFile && it.Type != store.TypeBundle {
 		http.NotFound(w, r)
 		return
 	}
-	rc, size, err := a.store.OpenFile(it)
+	if it.BurnAfterRead {
+		http.Error(w, "burn-after-read item: use POST to download and destroy it", http.StatusConflict)
+		return
+	}
+	p, err := a.openPayload(it)
 	if err != nil {
 		log.Println("open file:", err)
 		http.Error(w, "file unavailable", http.StatusInternalServerError)
 		return
 	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": it.Filename}))
-	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-	if it.BurnAfterRead {
-		w.Header().Set("X-Stash-Burned", "1")
+	defer p.close()
+	if err := a.sendPayload(w, p); err != nil {
+		log.Println("download:", err)
 	}
-	_, _ = io.Copy(w, rc)
-	_ = rc.Close()
-	if it.BurnAfterRead {
-		_ = a.store.Delete(it.ID)
+}
+
+// burnDownload sends a burn-after-read file or bundle to one caller at a time and deletes it once the
+// transfer completes. An interrupted transfer keeps the item so the owner can retry.
+func (a *App) burnDownload(w http.ResponseWriter, r *http.Request) {
+	it, burn := a.beginItemBurn(w, r, true)
+	if burn == nil {
+		return
 	}
+	defer burn.Abort()
+	p, err := a.openPayload(it)
+	if err != nil {
+		log.Println("open file:", err)
+		http.Error(w, "file unavailable", http.StatusInternalServerError)
+		return
+	}
+	sendErr := a.sendPayload(w, p)
+	p.close()
+	finishBurn(burn, sendErr)
 }
 
 func (a *App) serveBlobPreview(w http.ResponseWriter, r *http.Request, blobName, filename string, modTime time.Time) {

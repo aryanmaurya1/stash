@@ -14,6 +14,7 @@
     fetchItems,
     login,
     logout,
+    submitBurnDownload,
     UnauthorizedError,
     type SortMode,
     type TagCount,
@@ -312,7 +313,7 @@
       await collectionRef?.executeBurnCopy(intent.item);
     } else if (intent.kind === 'download') {
       notify('Downloading & burning item...');
-      window.location.assign(intent.url);
+      submitBurnDownload(intent.url);
       setTimeout(() => {
         loadItems();
       }, 1200);

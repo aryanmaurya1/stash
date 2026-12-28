@@ -310,7 +310,9 @@ export function createItemWithProgress(
 }
 
 export async function fetchItemBody(id: number, burn = false): Promise<string> {
-  const res = await fetch(apiUrl(`api/items/${id}/body${burn ? '?burn=1' : ''}`), {
+  // Burn-after-read items are destroyed by reading them, so the server only accepts POST for those.
+  const res = await fetch(apiUrl(`api/items/${id}/body`), {
+    method: burn ? 'POST' : 'GET',
     headers: XHR_HEADERS,
   });
   await ensureOk(res);
@@ -466,6 +468,17 @@ export async function consumePublicShareText(token: string): Promise<PublicShare
 
 export function itemDownloadUrl(id: number): string {
   return apiUrl(`api/items/${id}/download`);
+}
+
+/** Downloads a burn-after-read file. Submitted as a form POST so the browser streams it straight to disk. */
+export function submitBurnDownload(url: string): void {
+  const form = document.createElement('form');
+  form.method = 'POST';
+  form.action = url;
+  form.hidden = true;
+  document.body.appendChild(form);
+  form.submit();
+  form.remove();
 }
 
 export function itemPreviewUrl(id: number): string {

@@ -27,6 +27,9 @@ type Store struct {
 	shareKey  []byte
 	stopOnce  sync.Once
 	stopPurge chan struct{}
+
+	burnMu  sync.Mutex
+	burning map[int64]struct{} // burn-after-read items currently being delivered
 }
 
 // New opens or initializes the SQLite database and encrypted blobs directory inside dataDir,
@@ -138,6 +141,7 @@ func New(dataDir string, key []byte) (*Store, error) {
 		key:       key,
 		shareKey:  crypto.DeriveSubkey(key, "stash-share-v1"),
 		stopPurge: make(chan struct{}),
+		burning:   map[int64]struct{}{},
 	}
 	if err := st.rekeyShareHashes(); err != nil {
 		db.Close()
