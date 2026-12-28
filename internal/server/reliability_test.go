@@ -365,3 +365,16 @@ func TestPhonePhotoThumbnailIsUpright(t *testing.T) {
 		t.Errorf("thumbnail is %v, top red=%v, bottom red=%v; want upright 40x80 with red on top", s, r > b, r2 > b2)
 	}
 }
+
+func TestShareAPISeparatesUnlimitedFromUsedUp(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.Routes()
+	id, _ := a.store.AddText(store.TypeNote, "", "x")
+	for _, maxViews := range []int{0, 1} {
+		w := do(srv, nil, "POST", "/api/shares/"+addShare(t, a, id, maxViews)+"/consume", nil, "")
+		var got struct{ MaxViews, Remaining *int }
+		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || got.MaxViews == nil || *got.MaxViews != maxViews || *got.Remaining != 0 {
+			t.Errorf("max_views=%d: %s", maxViews, w.Body)
+		}
+	}
+}

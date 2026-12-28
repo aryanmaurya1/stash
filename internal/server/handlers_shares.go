@@ -205,6 +205,7 @@ func (a *App) apiShareConsume(w http.ResponseWriter, r *http.Request) {
 		"title":     it.Title,
 		"body":      it.Body,
 		"html":      htmlOut,
+		"maxViews":  o.share.MaxViews,
 		"remaining": remaining,
 		"burned":    it.BurnAfterRead,
 	})
@@ -291,6 +292,7 @@ func (a *App) shareConsume(w http.ResponseWriter, r *http.Request) {
 		"type":      it.Type,
 		"title":     it.Title,
 		"body":      it.Body,
+		"maxViews":  o.share.MaxViews,
 		"remaining": o.remaining(),
 		"burned":    it.BurnAfterRead,
 	})

@@ -117,7 +117,7 @@
     {:else if revealed}
       <div class="badges-row">
         <span class={`badge ${revealed.type}`}>{revealed.type}</span>
-        {#if revealed.remaining === 0 || revealed.burned}
+        {#if revealed.burned || (revealed.maxViews > 0 && revealed.remaining === 0)}
           <span class="badge urgent">Link consumed</span>
         {/if}
       </div>

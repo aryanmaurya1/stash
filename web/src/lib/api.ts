@@ -152,6 +152,8 @@ export interface PublicShareConsumed {
   title: string;
   body: string;
   html?: string;
+  /** 0 means unlimited. */
+  maxViews: number;
   remaining: number;
   burned: boolean;
 }
