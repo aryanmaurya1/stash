@@ -121,7 +121,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("POST /s/{token}", a.shareConsume)
 
 	// PWA Web Share Target
-	mux.HandleFunc("POST /share-target", a.auth.RequireShareTarget(a.pwaShareTarget))
+	mux.HandleFunc("POST /share-target", a.auth.RequireShareTarget(a.pwaShareTarget, a.shareTargetSignedOut))
 
 	// JSON & Media API routes for Svelte SPA
 	mux.HandleFunc("GET /api/items", a.auth.RequireAPI(a.apiListItems))

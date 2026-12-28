@@ -178,7 +178,7 @@ func TestFailedUploadsLeaveNothingBehind(t *testing.T) {
 	if code := post(strings.NewReader("garbage"), "multipart/form-data; boundary=x", "/api/items"); code != 400 {
 		t.Errorf("malformed upload: got %d", code)
 	}
-	if code := post(strings.NewReader("garbage"), "multipart/form-data; boundary=x", "/share-target"); code != 400 {
+	if code := post(strings.NewReader("garbage"), "multipart/form-data; boundary=x", "/share-target"); code != 303 {
 		t.Errorf("malformed share: got %d", code)
 	}
 	if in, blobs := filesIn(t, filepath.Join(dir, "incoming")), filesIn(t, filepath.Join(dir, "blobs")); in+blobs != 0 {

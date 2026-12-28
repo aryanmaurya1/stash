@@ -22,6 +22,7 @@
     type VaultItem,
   } from './lib/api';
   import { getPublicShareToken } from './lib/format';
+  import { readSharedText, shareResultMessage } from './lib/shared';
   import { applyTheme, getInitialTheme, type Theme } from './lib/theme';
 
   const publicShareToken = getPublicShareToken();
@@ -36,15 +37,21 @@
   let loginPassword = $state('');
   let showLoginPassword = $state(false);
   let loginError = $state('');
+  let loginNotice = $state('');
   let loggingIn = $state(false);
 
-  // Read initial URL filters & optional PWA GET share prefill
+  // Read initial URL filters & text shared from another app
   const initParams = new URLSearchParams(window.location.search);
-  const sharedTitle = (initParams.get('shared_title') || '').trim().slice(0, 200);
-  const sharedBody = [initParams.get('shared_text'), initParams.get('shared_url')]
-    .map((s) => (s || '').trim())
-    .filter(Boolean)
-    .join('\n');
+  const shared = readSharedText(document, initParams);
+  let prefill = $state({ title: shared.title, body: shared.body });
+  if (document.getElementById('stash-shared')) {
+    window.history.replaceState(null, '', './'); // a reload must not send the share again
+    loginNotice = shared.files
+      ? 'Shared files cannot be kept while you are signed out. Sign in, then share them again.'
+      : 'Sign in to save what you shared.';
+  }
+  let shareResult = $state(shared.files ? 'files_lost' : initParams.get('share_result'));
+  const notice = $derived(shareResultMessage(shareResult, maxUploadMB));
 
   let filterType = $state(initParams.get('type') || '');
   let filterTag = $state((initParams.get('tag') || '').replace(/^#+/, '').toLowerCase());
@@ -80,7 +87,7 @@
   let error = $state('');
   let updatedAt = $state('');
 
-  let composerOpen = $state(Boolean(sharedTitle || sharedBody));
+  let composerOpen = $state(Boolean(shared.title || shared.body));
 
   let deleteTarget = $state<VaultItem | null>(null);
   let deleting = $state(false);
@@ -236,6 +243,7 @@
       maxUploadBytes = sess.maxUploadBytes || maxUploadBytes;
       maxUploadMB = sess.maxUploadMB || maxUploadMB;
       loginPassword = '';
+      loginNotice = '';
       loading = true;
       await loadItems();
     } catch (err) {
@@ -371,6 +379,7 @@
         try {
           const sess = await checkSession();
           if (sess?.authenticated) {
+            if (shareResult === 'saved') notify('Saved to stash');
             authenticatedUser = sess.username;
             maxUploadBytes = sess.maxUploadBytes || maxUploadBytes;
             maxUploadMB = sess.maxUploadMB || maxUploadMB;
@@ -727,6 +736,9 @@
             <p class="auth-sub">Personal encrypted vault</p>
           </div>
 
+          {#if loginNotice}
+            <div class="auth-notice" role="status">{loginNotice}</div>
+          {/if}
           {#if loginError}
             <div class="auth-error" role="alert">{loginError}</div>
           {/if}
@@ -866,6 +878,13 @@
             </div>
           {/if}
 
+          {#if notice}
+            <div class="notice" role="alert">
+              <span>{notice}</span>
+              <button type="button" onclick={() => (shareResult = null)}>Dismiss</button>
+            </div>
+          {/if}
+
           <div class="meta-bar">
             <span>
               {#if error}
@@ -959,8 +978,8 @@
           bind:this={composerRef}
           {maxUploadBytes}
           {maxUploadMB}
-          initialTitle={sharedTitle}
-          initialBody={sharedBody}
+          initialTitle={prefill.title}
+          initialBody={prefill.body}
           onSaved={() => {
             page = 1;
             loadItems();
@@ -1286,6 +1305,24 @@
     margin-top: 2px;
     width: 100%;
     padding: 9px 12px;
+  }
+  .auth-notice {
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 12px;
+  }
+  .notice {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--red);
+    border-radius: 6px;
+    padding: 8px 10px;
+    font-size: 13px;
   }
   .auth-error {
     color: var(--red);

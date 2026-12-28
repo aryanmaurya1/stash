@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -255,6 +256,79 @@ func TestInvalidExpiryIsRefused(t *testing.T) {
 	}
 	if w := do(srv, c, "POST", base+"/edit", []byte("body=y&ttl=never"), formType); w.Code >= 400 || expires() {
 		t.Errorf("edit with ttl=never: %d, still expires: %v", w.Code, expires())
+	}
+}
+
+func sharePost(srv http.Handler, c *http.Cookie, body []byte, ct, site string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest("POST", "/share-target", bytes.NewReader(body))
+	r.Header.Set("Content-Type", ct)
+	r.Header.Set("Sec-Fetch-Site", site)
+	r.Header.Set("Sec-Fetch-Mode", "navigate")
+	if c != nil {
+		r.AddCookie(c)
+	}
+	w := httptest.NewRecorder()
+	srv.ServeHTTP(w, r)
+	return w
+}
+
+func TestShareTargetReportsTheResult(t *testing.T) {
+	a, _ := testApp(t) // 1 MiB limit
+	srv := a.Routes()
+	c := login(t, srv)
+	small, big := []byte("small"), make([]byte, 700<<10)
+	text := [][2]string{{"title", "T"}, {"text", "hello"}}
+	for name, tc := range map[string]struct {
+		fields [][2]string
+		files  [][]byte
+		want   string
+		items  int
+	}{
+		"text":                   {text, nil, shareSaved, 1},
+		"title only":             {text[:1], nil, shareSaved, 1},
+		"file and text":          {text, [][]byte{small}, shareSaved, 2},
+		"one of two files fits":  {nil, [][]byte{big, big}, sharePartial, 1},
+		"file too large":         {text[:1], [][]byte{make([]byte, 1<<20+1)}, shareTooLarge, 0},
+		"text, file too large":   {text, [][]byte{make([]byte, 1<<20+1)}, sharePartial, 1},
+		"request far over limit": {nil, [][]byte{make([]byte, 3<<20)}, shareTooLarge, 0},
+		"nothing":                {nil, nil, shareFailed, 0},
+	} {
+		before, _, _ := a.store.List("", "", 100, 0)
+		body, ct := multipartBody(t, tc.fields, "files", tc.files...)
+		w := sharePost(srv, c, body, ct, "none")
+		after, _, _ := a.store.List("", "", 100, 0)
+		if loc := w.Header().Get("Location"); w.Code != 303 || loc != "/?share_result="+tc.want || len(after)-len(before) != tc.items {
+			t.Errorf("%s: %d %s with %d items, want %s with %d", name, w.Code, loc, len(after)-len(before), tc.want, tc.items)
+		}
+	}
+}
+
+func TestShareWhileSignedOutKeepsTheText(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.Routes()
+	block := regexp.MustCompile(`<script type="application/json" id="stash-shared">(.*?)</script>`)
+	evil := `</script><script>alert(1)</script>`
+	body, ct := multipartBody(t, [][2]string{{"title", evil}, {"text", "hello & bye"}, {"url", "https://example.org/x"}}, "files", []byte("photo"))
+	w := sharePost(srv, nil, body, ct, "none")
+	m := block.FindStringSubmatch(w.Body.String())
+	if w.Code != 200 || m == nil {
+		t.Fatalf("shared text was not handed back: %d", w.Code)
+	}
+	var got sharedText
+	if err := json.Unmarshal([]byte(m[1]), &got); err != nil || got != (sharedText{Title: evil, Body: "hello & bye\nhttps://example.org/x", Files: true}) {
+		t.Errorf("got %+v, %v", got, err)
+	}
+	if strings.Contains(w.Body.String(), evil) || strings.Contains(w.Body.String(), "hello & bye") {
+		t.Error("shared text is not escaped for HTML")
+	}
+	if items, _, _ := a.store.List("", "", 10, 0); len(items) != 0 {
+		t.Error("something was stored for a signed-out visitor")
+	}
+	if w := sharePost(srv, nil, body, ct, "cross-site"); w.Code != 303 || w.Header().Get("Location") != "/login" {
+		t.Errorf("cross-site post while signed out: %d %s", w.Code, w.Header().Get("Location"))
+	}
+	if w := sharePost(srv, nil, bytes.Repeat([]byte("x"), 3<<20), "text/plain", "none"); w.Code != 200 {
+		t.Errorf("oversized junk: %d", w.Code)
 	}
 }
 

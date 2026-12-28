@@ -151,20 +151,23 @@ func (a *Auth) Require(next http.HandlerFunc) http.HandlerFunc {
 
 // RequireShareTarget authenticates PWA Web Share Target POST navigations initiated by the OS
 // share sheet (Sec-Fetch-Site: none, Sec-Fetch-Mode: navigate) or same-origin submissions.
-func (a *Auth) RequireShareTarget(next http.HandlerFunc) http.HandlerFunc {
+// The same requests go to signedOut when there is no session, instead of losing what was shared.
+func (a *Auth) RequireShareTarget(next, signedOut http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if !a.LoggedIn(r) {
-			http.Redirect(w, r, "/login", http.StatusSeeOther)
-			return
-		}
 		sfs := r.Header.Get("Sec-Fetch-Site")
 		sfm := r.Header.Get("Sec-Fetch-Mode")
 		osShare := sfs == "none" && (sfm == "navigate" || sfm == "")
-		if !osShare && !a.sameOrigin(r) {
+		allowed := osShare || a.sameOrigin(r)
+		switch loggedIn := a.LoggedIn(r); {
+		case loggedIn && allowed:
+			next(w, r)
+		case loggedIn:
 			http.Error(w, "forbidden", http.StatusForbidden)
-			return
+		case allowed:
+			signedOut(w, r)
+		default:
+			http.Redirect(w, r, "/login", http.StatusSeeOther)
 		}
-		next(w, r)
 	}
 }
 
