@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"errors"
 	"io"
 	"log"
 	"mime/multipart"
@@ -126,6 +127,21 @@ func (a *App) apiAuthMe(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, a.authSessionPayload())
 }
 
+// maxLoginBody caps login requests, which arrive before authentication. It is also the in-memory
+// limit for multipart parsing, so a login can never spool data to disk.
+const maxLoginBody = 64 << 10
+
+func parseLoginForm(w http.ResponseWriter, r *http.Request) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxLoginBody)
+	if err := r.ParseForm(); err != nil {
+		return err
+	}
+	if err := r.ParseMultipartForm(maxLoginBody); err != nil && !errors.Is(err, http.ErrNotMultipart) {
+		return err
+	}
+	return nil
+}
+
 func (a *App) apiAuthLogin(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Username string `json:"username"`
@@ -138,6 +154,10 @@ func (a *App) apiAuthLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	} else {
+		if err := parseLoginForm(w, r); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+			return
+		}
 		req.Username = r.FormValue("username")
 		req.Password = r.FormValue("password")
 	}
@@ -164,6 +184,10 @@ func (a *App) loginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) loginPost(w http.ResponseWriter, r *http.Request) {
+	if err := parseLoginForm(w, r); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request body"})
+		return
+	}
 	a.auth.Login(w, r, func(status int, msg string) {
 		writeJSON(w, status, map[string]string{"error": msg})
 	})
