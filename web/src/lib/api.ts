@@ -232,11 +232,13 @@ export async function login(username: string, password: string): Promise<AuthSes
   return parseJSON<AuthSession>(res);
 }
 
+/** Ends the session, or throws if the server did not confirm it. */
 export async function logout(): Promise<void> {
-  await fetch(apiUrl('api/auth/logout'), {
+  const res = await fetch(apiUrl('api/auth/logout'), {
     method: 'POST',
     headers: XHR_HEADERS,
   });
+  if (res.status !== 401) await ensureOk(res);
 }
 
 export interface ItemsQuery {

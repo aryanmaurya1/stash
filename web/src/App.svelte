@@ -270,7 +270,14 @@
   }
 
   async function handleLogout() {
-    await logout();
+    try {
+      await logout();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      error = `Could not log out (${reason}). You are still signed in on this device.`;
+      notify('Logout failed. You are still signed in');
+      return;
+    }
     handleUnauthorized();
     loginPassword = '';
   }
