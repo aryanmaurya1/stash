@@ -379,10 +379,16 @@ export async function renderMarkdownPreview(markdown: string): Promise<string> {
   return res.text();
 }
 
-export async function fetchTextPreview(previewUrl: string): Promise<string> {
+/** Fetches a text file in full. */
+export async function fetchFileText(previewUrl: string): Promise<string> {
   const res = await fetch(previewUrl, { headers: XHR_HEADERS });
   await ensureOk(res);
-  const txt = await res.text();
+  return res.text();
+}
+
+/** Fetches a text file for display, cut to a length the page can show. Do not copy the result. */
+export async function fetchTextPreview(previewUrl: string): Promise<string> {
+  const txt = await fetchFileText(previewUrl);
   return txt.length > 65536 ? txt.slice(0, 65536) + '\n… (truncated)' : txt;
 }
 

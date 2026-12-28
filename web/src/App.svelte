@@ -1063,6 +1063,7 @@
       item={editTarget}
       onClose={() => (editTarget = null)}
       onSaved={() => {
+        if (editTarget) collectionRef?.hideRevealed(editTarget.id);
         editTarget = null;
         notify('Updated item');
         loadItems();

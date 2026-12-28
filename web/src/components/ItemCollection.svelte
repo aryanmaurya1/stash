@@ -6,6 +6,7 @@
     bundleFileThumbUrl,
     bundleFileZipEntryUrl,
     bundleFileZipUrl,
+    fetchFileText,
     fetchItemBody,
     fetchTextPreview,
     fetchZipEntries,
@@ -213,6 +214,11 @@
     }, 1500);
   }
 
+  async function copyText(key: string, text: string, label?: string) {
+    if (await copyToClipboard(text)) markCopied(key, label);
+    else onNotify('Could not copy: the browser refused access to the clipboard');
+  }
+
   function itemHeading(it: VaultItem): string {
     if (it.type === 'file') {
       return it.title ? `${it.title} · ${it.filename}` : it.filename;
@@ -227,6 +233,13 @@
     const text = it.body || '';
     if (!text) return false;
     return text.length > 650 || text.split('\n').length > 12;
+  }
+
+  /** Hides a revealed secret, for example because it was just edited. */
+  export function hideRevealed(id: number) {
+    const next = { ...revealedSecrets };
+    delete next[id];
+    revealedSecrets = next;
   }
 
   export async function executeBurnReveal(it: VaultItem) {
@@ -255,9 +268,18 @@
     busyKey = `copy:${it.id}`;
     try {
       const text = await fetchItemBody(it.id, true);
-      await copyToClipboard(text);
-      markCopied(`item:${it.id}`, 'Copied & burned from vault');
-      setTimeout(onRefresh, 400);
+      if (await copyToClipboard(text)) {
+        markCopied(`item:${it.id}`, 'Copied & burned from vault');
+        setTimeout(onRefresh, 400);
+        return;
+      }
+      // The server no longer has the text, so this page holds the only copy: show it.
+      revealedSecrets = {
+        ...revealedSecrets,
+        [it.id]: { text, secondsLeft: 0, burned: true },
+      };
+      expandedRows = { ...expandedRows, [it.id]: true };
+      onNotify('Could not copy. The burned text is shown below; copy it by hand');
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         onUnauthorized();
@@ -273,10 +295,7 @@
   async function handleRevealToggle(it: VaultItem) {
     const existing = revealedSecrets[it.id];
     if (existing) {
-      if (existing.burned) return;
-      const next = { ...revealedSecrets };
-      delete next[it.id];
-      revealedSecrets = next;
+      if (!existing.burned) hideRevealed(it.id);
       return;
     }
     if (it.burnAfterRead) {
@@ -303,10 +322,11 @@
   }
 
   async function handleCopyItem(it: VaultItem) {
+    const key = `item:${it.id}`;
+    // Only burned text is taken from the page. A secret on display may have been changed since.
     const revealed = revealedSecrets[it.id];
-    if (revealed) {
-      const ok = await copyToClipboard(revealed.text);
-      if (ok) markCopied(`item:${it.id}`);
+    if (revealed?.burned) {
+      await copyText(key, revealed.text);
       return;
     }
     if (it.burnAfterRead) {
@@ -316,8 +336,7 @@
     busyKey = `copy:${it.id}`;
     try {
       const text = it.body !== undefined && it.type !== 'secret' ? it.body : await fetchItemBody(it.id, false);
-      const ok = await copyToClipboard(text);
-      if (ok) markCopied(`item:${it.id}`);
+      await copyText(key, text);
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         onUnauthorized();
@@ -332,9 +351,7 @@
   async function handleCopyPreviewUrl(key: string, url: string) {
     busyKey = key;
     try {
-      const text = await fetchTextPreview(url);
-      const ok = await copyToClipboard(text);
-      if (ok) markCopied(key, 'Copied file text');
+      await copyText(key, await fetchFileText(url), 'Copied file text');
     } catch (err) {
       if (err instanceof UnauthorizedError) {
         onUnauthorized();

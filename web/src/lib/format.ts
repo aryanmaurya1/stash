@@ -60,18 +60,18 @@ export async function copyToClipboard(text: string): Promise<boolean> {
   } catch {
     // fallback below
   }
+  const ta = document.createElement('textarea');
   try {
-    const ta = document.createElement('textarea');
     ta.value = text;
     ta.setAttribute('readonly', 'true');
     ta.className = 'sr-copy-fallback';
     document.body.appendChild(ta);
     ta.select();
-    document.execCommand('copy');
-    document.body.removeChild(ta);
-    return true;
+    return document.execCommand('copy'); // false means refused, it does not throw
   } catch {
     return false;
+  } finally {
+    document.body.removeChild(ta);
   }
 }
 
