@@ -186,7 +186,12 @@ func TestBurnItemHasExactlyOneReader(t *testing.T) {
 			if i%2 == 1 {
 				path = "/s/" + tok
 			}
-			return strings.Contains(do(srv, nil, "POST", path, nil, "").Body.String(), burnText)
+			r := httptest.NewRequest("POST", path, nil)
+			r.RemoteAddr = fmt.Sprintf("10.0.%d.%d:1234", round, i) // late readers count as wrong guesses
+			r.Header.Set("Origin", "http://example.com")
+			w := httptest.NewRecorder()
+			srv.ServeHTTP(w, r)
+			return strings.Contains(w.Body.String(), burnText)
 		}); got != 1 {
 			t.Fatalf("round %d: %d share recipients received the text, want 1", round, got)
 		}
