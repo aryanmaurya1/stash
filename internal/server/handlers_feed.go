@@ -5,7 +5,6 @@ import (
 	"errors"
 	"io"
 	"log"
-	"mime/multipart"
 	"net/http"
 	"strconv"
 	"strings"
@@ -255,49 +254,33 @@ func (a *App) previewMarkdown(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) pwaShareTarget(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, a.max+1<<20)
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		http.Error(w, "shared payload too large or malformed", http.StatusRequestEntityTooLarge)
+	files, ok := a.receiveForm(w, r)
+	if !ok {
 		return
 	}
-	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
-	}
+	defer files.discard()
 	title := store.TruncateRunes(strings.TrimSpace(r.FormValue("title")), 200)
 	text := strings.TrimSpace(r.FormValue("text"))
 	sharedURL := strings.TrimSpace(r.FormValue("url"))
 	opts := store.ItemOpts{Tags: []string{"shared"}}
 
 	var savedFiles int
-	if r.MultipartForm != nil {
-		var valid []*multipart.FileHeader
-		var total int64
-		for _, fh := range r.MultipartForm.File["files"] {
-			if fh.Size > a.max || total+fh.Size > a.max {
-				continue
-			}
-			total += fh.Size
-			valid = append(valid, fh)
+	var valid []*store.Upload
+	var total int64
+	for _, f := range files["files"] {
+		if total+f.Size > a.max {
+			continue
 		}
-		if len(valid) == 1 {
-			if f, err := valid[0].Open(); err == nil {
-				if _, err = a.store.AddFileOpts(title, valid[0].Filename, f, opts); err == nil {
-					savedFiles = 1
-				}
-				f.Close()
-			}
-		} else if len(valid) > 1 {
-			inputs := make([]store.BundleFileInput, len(valid))
-			for i, fh := range valid {
-				fhCopy := fh
-				inputs[i] = store.BundleFileInput{
-					Filename: fhCopy.Filename,
-					Open:     func() (io.ReadCloser, error) { return fhCopy.Open() },
-				}
-			}
-			if _, err := a.store.AddBundleOpts(title, inputs, opts); err == nil {
-				savedFiles = len(valid)
-			}
+		total += f.Size
+		valid = append(valid, f)
+	}
+	if len(valid) == 1 {
+		if _, err := a.store.AddUpload(title, valid[0], opts); err == nil {
+			savedFiles = 1
+		}
+	} else if len(valid) > 1 {
+		if _, err := a.store.AddUploadBundle(title, valid, opts); err == nil {
+			savedFiles = len(valid)
 		}
 	}
 

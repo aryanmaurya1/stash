@@ -28,6 +28,9 @@ type Store struct {
 	stopOnce  sync.Once
 	stopPurge chan struct{}
 
+	// incomingDir holds uploads that are encrypted but not yet attached to an item.
+	incomingDir string
+
 	burnMu  sync.Mutex
 	burning map[int64]struct{} // burn-after-read items currently being delivered
 }
@@ -37,6 +40,10 @@ type Store struct {
 func New(dataDir string, key []byte) (*Store, error) {
 	blobDir := filepath.Join(dataDir, "blobs")
 	if err := os.MkdirAll(blobDir, 0o700); err != nil {
+		return nil, err
+	}
+	incomingDir := filepath.Join(dataDir, "incoming")
+	if err := os.MkdirAll(incomingDir, 0o700); err != nil {
 		return nil, err
 	}
 	dbPath := filepath.Join(dataDir, "stash.db")
@@ -142,11 +149,14 @@ func New(dataDir string, key []byte) (*Store, error) {
 		shareKey:  crypto.DeriveSubkey(key, "stash-share-v1"),
 		stopPurge: make(chan struct{}),
 		burning:   map[int64]struct{}{},
+
+		incomingDir: incomingDir,
 	}
 	if err := st.rekeyShareHashes(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("upgrade share links: %w", err)
 	}
+	st.clearIncoming()
 	_, _ = st.PurgeExpired()
 	go st.purgeLoop()
 	return st, nil

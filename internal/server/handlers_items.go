@@ -1,7 +1,6 @@
 package server
 
 import (
-	"archive/zip"
 	"errors"
 	"fmt"
 	"io"
@@ -20,25 +19,12 @@ import (
 
 var errHandled = errors.New("handled")
 
-const maxFolderFiles = 10000
-
 func (a *App) create(w http.ResponseWriter, r *http.Request) {
-	r.Body = http.MaxBytesReader(w, r.Body, a.max+1<<20)
-	ct := r.Header.Get("Content-Type")
-	if strings.HasPrefix(ct, "multipart/form-data") {
-		if err := r.ParseMultipartForm(8 << 20); err != nil {
-			http.Error(w, "request too large or malformed", http.StatusRequestEntityTooLarge)
-			return
-		}
-		if r.MultipartForm != nil {
-			defer r.MultipartForm.RemoveAll()
-		}
-	} else {
-		if err := r.ParseForm(); err != nil {
-			http.Error(w, "request too large or malformed", http.StatusRequestEntityTooLarge)
-			return
-		}
+	files, ok := a.receiveForm(w, r)
+	if !ok {
+		return
 	}
+	defer files.discard()
 
 	typ := r.FormValue("type")
 	title := store.TruncateRunes(strings.TrimSpace(r.FormValue("title")), 200)
@@ -55,39 +41,32 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 		}
 		id, err = a.store.AddTextOpts(typ, title, body, opts)
 	case store.TypeFile:
-		if r.MultipartForm != nil && (len(r.MultipartForm.File["files"]) > 1 || len(r.MultipartForm.File["file"]) > 1) {
-			id, err = a.createBundle(w, r, title, opts)
-			if err == errHandled {
-				return
-			}
+		if len(files["files"]) > 1 || len(files["file"]) > 1 {
+			id, err = a.createBundle(w, r, files, title, opts)
 			break
 		}
-		f, hdr, ferr := r.FormFile("file")
-		if ferr != nil {
+		if len(files["file"]) == 0 {
 			http.Error(w, "no file selected", http.StatusBadRequest)
 			return
 		}
-		defer f.Close()
-		if hdr.Size > a.max {
+		f := files["file"][0]
+		if f.Size > a.max {
 			http.Error(w, "file too large", http.StatusRequestEntityTooLarge)
 			return
 		}
-		id, err = a.store.AddFileOpts(title, hdr.Filename, f, opts)
+		id, err = a.store.AddUpload(title, f, opts)
 	case store.TypeBundle:
-		id, err = a.createBundle(w, r, title, opts)
-		if err == errHandled {
-			return
-		}
+		id, err = a.createBundle(w, r, files, title, opts)
 	case "folder":
-		id, err = a.createFolder(w, r, title, opts)
-		if err == errHandled {
-			return
-		}
+		id, err = a.createFolder(w, r, files, title, opts)
 	default:
 		http.Error(w, "bad type", http.StatusBadRequest)
 		return
 	}
 
+	if err == errHandled {
+		return
+	}
 	if err != nil {
 		log.Println("create:", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
@@ -104,104 +83,50 @@ func (a *App) create(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-func (a *App) createBundle(w http.ResponseWriter, r *http.Request, title string, opts store.ItemOpts) (int64, error) {
-	if r.MultipartForm == nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return 0, errHandled
-	}
-	files := r.MultipartForm.File["files"]
+func (a *App) createBundle(w http.ResponseWriter, r *http.Request, received uploadedFiles, title string, opts store.ItemOpts) (int64, error) {
+	files := received["files"]
 	if len(files) == 0 {
-		files = r.MultipartForm.File["file"]
+		files = received["file"]
 	}
 	if len(files) == 0 || len(files) > maxFolderFiles {
 		http.Error(w, "invalid bundle upload", http.StatusBadRequest)
 		return 0, errHandled
 	}
-	names := r.MultipartForm.Value["names"]
-	var total int64
-	inputs := make([]store.BundleFileInput, len(files))
-	for i, fh := range files {
-		total += fh.Size
-		if fh.Size > a.max || total > a.max {
-			http.Error(w, "bundle too large", http.StatusRequestEntityTooLarge)
-			return 0, errHandled
-		}
-		fname := fh.Filename
+	if totalSize(files) > a.max {
+		http.Error(w, "bundle too large", http.StatusRequestEntityTooLarge)
+		return 0, errHandled
+	}
+	names := r.Form["names"]
+	for i, f := range files {
 		if i < len(names) && strings.TrimSpace(names[i]) != "" {
-			fname = strings.TrimSpace(names[i])
-		}
-		fhCopy := fh
-		inputs[i] = store.BundleFileInput{
-			Filename: fname,
-			Open:     func() (io.ReadCloser, error) { return fhCopy.Open() },
+			f.Filename = store.SanitizeFilename(strings.TrimSpace(names[i]))
 		}
 	}
-	return a.store.AddBundleOpts(title, inputs, opts)
+	return a.store.AddUploadBundle(title, files, opts)
 }
 
 // createFolder zips uploaded folder contents (files + relative paths) into one
-// stored file item named "<folder>.zip" using a private temporary file to avoid OOM.
-func (a *App) createFolder(w http.ResponseWriter, r *http.Request, title string, opts store.ItemOpts) (int64, error) {
-	if r.MultipartForm == nil {
-		http.Error(w, "bad request", http.StatusBadRequest)
-		return 0, errHandled
-	}
-	files, paths := r.MultipartForm.File["files"], r.MultipartForm.Value["paths"]
+// stored file item named "<folder>.zip".
+func (a *App) createFolder(w http.ResponseWriter, r *http.Request, received uploadedFiles, title string, opts store.ItemOpts) (int64, error) {
+	files, paths := received["files"], r.Form["paths"]
 	if len(files) == 0 || len(files) != len(paths) || len(files) > maxFolderFiles {
 		http.Error(w, "invalid folder upload", http.StatusBadRequest)
 		return 0, errHandled
 	}
-	tmp, err := os.CreateTemp("", "stash-zip-*.zip")
-	if err != nil {
-		return 0, err
-	}
-	tmpName := tmp.Name()
-	defer func() {
-		tmp.Close()
-		os.Remove(tmpName)
-	}()
-
-	var total int64
-	zw := zip.NewWriter(tmp)
-	seen := map[string]bool{}
-	for i, fh := range files {
-		total += fh.Size
-		if total > a.max {
-			zw.Close()
-			http.Error(w, "folder too large", http.StatusRequestEntityTooLarge)
-			return 0, errHandled
-		}
-		name := store.SanitizeZipPath(paths[i])
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		src, err := fh.Open()
-		if err != nil {
-			zw.Close()
-			return 0, err
-		}
-		dst, err := zw.CreateHeader(&zip.FileHeader{Name: name, Method: zip.Deflate, Modified: time.Now()})
-		if err == nil {
-			_, err = io.Copy(dst, src)
-		}
-		src.Close()
-		if err != nil {
-			zw.Close()
-			return 0, err
-		}
-	}
-	if err := zw.Close(); err != nil {
-		return 0, err
-	}
-	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
-		return 0, err
+	if totalSize(files) > a.max {
+		http.Error(w, "folder too large", http.StatusRequestEntityTooLarge)
+		return 0, errHandled
 	}
 	root := store.SanitizeFilename(r.FormValue("name"))
 	if root == "file" {
 		root = "folder"
 	}
-	return a.store.AddFileOpts(title, root+".zip", tmp, opts)
+	zipped, err := a.store.ZipUploads(root+".zip", paths, files)
+	if err != nil {
+		return 0, err
+	}
+	defer zipped.Discard()
+	return a.store.AddUpload(title, zipped, opts)
 }
 
 func (a *App) item(w http.ResponseWriter, r *http.Request) *store.Item {

@@ -149,16 +149,17 @@ func (s *Store) thumbPath(blobName string) (string, error) {
 }
 
 func (s *Store) sealNewBlob(r io.Reader) (blobName string, size int64, err error) {
+	return s.sealBlobIn(s.blobDir, s.key, r)
+}
+
+func (s *Store) sealBlobIn(dir string, key []byte, r io.Reader) (blobName string, size int64, err error) {
 	name := randomName()
-	p, err := s.blobPath(name)
-	if err != nil {
-		return "", 0, err
-	}
+	p := filepath.Join(dir, name)
 	f, err := os.OpenFile(p, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return "", 0, err
 	}
-	size, err = crypto.SealStream(s.key, blobAAD(name), f, r)
+	size, err = crypto.SealStream(key, blobAAD(name), f, r)
 	cerr := f.Close()
 	if err != nil {
 		os.Remove(p)

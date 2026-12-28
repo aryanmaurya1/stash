@@ -50,6 +50,26 @@ func (s *Store) AddText(typ, title, body string) (int64, error) {
 	return s.AddTextOpts(typ, title, body, ItemOpts{})
 }
 
+// insertItem adds an item row. A text body is bound to the row ID, so it is encrypted after the insert assigns it.
+func (s *Store) insertItem(tx *sql.Tx, it Item, opts ItemOpts) (int64, error) {
+	now := time.Now().Unix()
+	res, err := tx.Exec(`INSERT INTO items(type,title,filename,size,blob_name,created_at,updated_at,expires_at,burn_after_read,tags) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		it.Type, it.Title, it.Filename, it.Size, it.BlobName, now, now, expToUnix(opts.ExpiresAt), boolToInt(opts.BurnAfterRead), encodeTags(opts.Tags))
+	if err != nil {
+		return 0, err
+	}
+	id, err := res.LastInsertId()
+	if err != nil || it.Type == TypeFile || it.Type == TypeBundle {
+		return id, err
+	}
+	body, err := crypto.SealWithAAD(s.key, []byte(it.Body), itemAAD(id, it.Type))
+	if err != nil {
+		return 0, err
+	}
+	_, err = tx.Exec(`UPDATE items SET body_enc=? WHERE id=?`, body, id)
+	return id, err
+}
+
 // AddTextOpts encrypts body with AES-256-GCM bound to the new item's ID and type.
 func (s *Store) AddTextOpts(typ, title, body string, opts ItemOpts) (int64, error) {
 	tx, err := s.db.Begin()
@@ -57,28 +77,11 @@ func (s *Store) AddTextOpts(typ, title, body string, opts ItemOpts) (int64, erro
 		return 0, err
 	}
 	defer tx.Rollback()
-
-	now := time.Now().Unix()
-	res, err := tx.Exec(`INSERT INTO items(type,title,size,created_at,updated_at,expires_at,burn_after_read,tags) VALUES(?,?,?,?,?,?,?,?)`,
-		typ, title, len(body), now, now, expToUnix(opts.ExpiresAt), boolToInt(opts.BurnAfterRead), encodeTags(opts.Tags))
+	id, err := s.insertItem(tx, Item{Type: typ, Title: title, Body: body, Size: int64(len(body))}, opts)
 	if err != nil {
 		return 0, err
 	}
-	id, err := res.LastInsertId()
-	if err != nil {
-		return 0, err
-	}
-	enc, err := crypto.SealWithAAD(s.key, []byte(body), itemAAD(id, typ))
-	if err != nil {
-		return 0, err
-	}
-	if _, err := tx.Exec(`UPDATE items SET body_enc=? WHERE id=?`, enc, id); err != nil {
-		return 0, err
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, err
-	}
-	return id, nil
+	return id, tx.Commit()
 }
 
 // AddFile streams r into an encrypted blob without TTL or tags.
@@ -88,85 +91,74 @@ func (s *Store) AddFile(title, filename string, r io.Reader) (int64, error) {
 
 // AddFileOpts streams r into a 64 KiB chunk-encrypted blob and inserts an item row.
 func (s *Store) AddFileOpts(title, filename string, r io.Reader, opts ItemOpts) (int64, error) {
-	name, size, err := s.sealNewBlob(r)
+	u, err := s.ReceiveUpload(filename, r)
 	if err != nil {
 		return 0, err
 	}
-	now := time.Now().Unix()
-	res, err := s.db.Exec(`INSERT INTO items(type,title,filename,size,blob_name,created_at,updated_at,expires_at,burn_after_read,tags) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		TypeFile, title, SanitizeFilename(filename), size, name, now, now, expToUnix(opts.ExpiresAt), boolToInt(opts.BurnAfterRead), encodeTags(opts.Tags))
-	if err != nil {
-		s.removeBlobFiles(name)
-		return 0, err
-	}
-	return res.LastInsertId()
+	defer u.Discard()
+	return s.AddUpload(title, u, opts)
 }
 
-// AddBundleOpts encrypts multiple files into independent stream blobs and groups them under one bundle item.
-func (s *Store) AddBundleOpts(title string, inputs []BundleFileInput, opts ItemOpts) (int64, error) {
-	if len(inputs) == 0 {
+// AddUpload turns a received upload into a file item.
+func (s *Store) AddUpload(title string, u *Upload, opts ItemOpts) (_ int64, err error) {
+	if err := u.attach(); err != nil {
+		return 0, err
+	}
+	defer func() {
+		if err != nil {
+			s.removeBlobFiles(u.name)
+		}
+	}()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	id, err := s.insertItem(tx, Item{Type: TypeFile, Title: title, Filename: u.Filename, Size: u.Size, BlobName: u.name}, opts)
+	if err != nil {
+		return 0, err
+	}
+	return id, tx.Commit()
+}
+
+// AddUploadBundle groups received uploads under one bundle item.
+func (s *Store) AddUploadBundle(title string, uploads []*Upload, opts ItemOpts) (_ int64, err error) {
+	if len(uploads) == 0 {
 		return 0, errors.New("bundle has no files")
 	}
-	built := make([]ItemFile, 0, len(inputs))
-	cleanup := func() {
-		for _, bf := range built {
-			s.removeBlobFiles(bf.BlobName)
-		}
-	}
-	var totalSize int64
-	for i, in := range inputs {
-		rc, err := in.Open()
+	defer func() {
 		if err != nil {
-			cleanup()
+			for _, u := range uploads {
+				s.removeBlobFiles(u.name)
+			}
+		}
+	}()
+	files := make([]ItemFile, len(uploads))
+	var total int64
+	for i, u := range uploads {
+		if err := u.attach(); err != nil {
 			return 0, err
 		}
-		blobName, size, serr := s.sealNewBlob(rc)
-		_ = rc.Close()
-		if serr != nil {
-			cleanup()
-			return 0, serr
-		}
-		totalSize += size
-		built = append(built, ItemFile{
-			Ord:      i,
-			Filename: SanitizeFilename(in.Filename),
-			Size:     size,
-			BlobName: blobName,
-		})
+		files[i] = ItemFile{Ord: i, Filename: u.Filename, Size: u.Size, BlobName: u.name}
+		total += u.Size
 	}
 
 	tx, err := s.db.Begin()
 	if err != nil {
-		cleanup()
 		return 0, err
 	}
 	defer tx.Rollback()
-
-	now := time.Now().Unix()
-	summary := bundleSummary(built)
-	res, err := tx.Exec(`INSERT INTO items(type,title,filename,size,blob_name,created_at,updated_at,expires_at,burn_after_read,tags) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		TypeBundle, title, summary, totalSize, "", now, now, expToUnix(opts.ExpiresAt), boolToInt(opts.BurnAfterRead), encodeTags(opts.Tags))
+	id, err := s.insertItem(tx, Item{Type: TypeBundle, Title: title, Filename: bundleSummary(files), Size: total}, opts)
 	if err != nil {
-		cleanup()
 		return 0, err
 	}
-	itemID, err := res.LastInsertId()
-	if err != nil {
-		cleanup()
-		return 0, err
-	}
-	for _, bf := range built {
+	for _, bf := range files {
 		if _, err := tx.Exec(`INSERT INTO item_files(item_id, ord, filename, size, blob_name) VALUES(?,?,?,?,?)`,
-			itemID, bf.Ord, bf.Filename, bf.Size, bf.BlobName); err != nil {
-			cleanup()
+			id, bf.Ord, bf.Filename, bf.Size, bf.BlobName); err != nil {
 			return 0, err
 		}
 	}
-	if err := tx.Commit(); err != nil {
-		cleanup()
-		return 0, err
-	}
-	return itemID, nil
+	return id, tx.Commit()
 }
 
 const cols = `id,type,title,filename,size,body_enc,blob_name,created_at,pinned,expires_at,burn_after_read,tags,updated_at`

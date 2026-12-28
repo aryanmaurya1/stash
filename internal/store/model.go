@@ -41,12 +41,6 @@ type ItemFile struct {
 	BlobName string `json:"-"`
 }
 
-// BundleFileInput supplies a lazy stream opener for adding a file into a bundle.
-type BundleFileInput struct {
-	Filename string
-	Open     func() (io.ReadCloser, error)
-}
-
 // Item represents a vault card (snippet, note, secret, single file, or multi-file bundle).
 type Item struct {
 	ID            int64
