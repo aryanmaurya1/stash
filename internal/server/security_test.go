@@ -2,6 +2,7 @@ package server
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -9,6 +10,8 @@ import (
 	"testing"
 
 	"stash/internal/auth"
+	"stash/internal/crypto"
+	"stash/web"
 )
 
 // inParallel runs f n times at once and returns how many calls reported true.
@@ -59,5 +62,50 @@ func TestLoginLimitHoldsUnderParallelGuesses(t *testing.T) {
 	}
 	if code := attempt("203.0.113.5", "pw"); code != 200 {
 		t.Fatalf("other clients were locked out: %d", code)
+	}
+}
+
+func TestChangingCredentialsSignsOutSessions(t *testing.T) {
+	dir := t.TempDir()
+	const secret = "0123456789abcdef-secret"
+	open := func(user, pw string) *App {
+		t.Helper()
+		h, err := crypto.HashConfiguredPassword(pw, secret)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := Open(dir, user, h, secret, 1<<20, "", web.Assets)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+	status := func(a *App, c *http.Cookie) int {
+		w := do(a.Routes(), c, "GET", "/api/auth/me", nil, "")
+		_, _ = io.Copy(io.Discard, w.Body)
+		return w.Code
+	}
+
+	a := open("admin", "pw")
+	c := login(t, a.Routes())
+	a.Close()
+
+	a = open("admin", "pw")
+	if code := status(a, c); code != 200 {
+		t.Fatalf("plain restart signed the user out: %d", code)
+	}
+	a.Close()
+
+	a = open("admin", "new-password")
+	if code := status(a, c); code != http.StatusUnauthorized {
+		t.Fatalf("old session still works after a password change: %d", code)
+	}
+	a.Close()
+
+	// Changing it back must not revive the old session.
+	a = open("admin", "pw")
+	defer a.Close()
+	if code := status(a, c); code != http.StatusUnauthorized {
+		t.Fatalf("old session came back: %d", code)
 	}
 }

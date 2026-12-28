@@ -76,6 +76,14 @@ func Open(dataDir, user, pwHash, secret string, maxUpload int64, trustedProxy st
 		log.Printf("migrated %d text items and %d file blobs to new encryption format (old blobs removed)", nText, nFiles)
 	}
 	au := auth.New(user, pwHash, macKey, st, trustedProxy)
+	revoked, err := st.SyncCredentialTag(au.CredentialTag())
+	if err != nil {
+		st.Close()
+		return nil, fmt.Errorf("check login credentials: %w", err)
+	}
+	if revoked > 0 {
+		log.Printf("signed out %d session(s): login credentials changed, or first start since credential tracking was added", revoked)
+	}
 	app, err := New(st, au, webFS, maxUpload)
 	if err != nil {
 		st.Close()

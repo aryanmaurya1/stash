@@ -48,7 +48,7 @@ func LoadFromEnv() (Config, error) {
 			return Config{}, errors.New("set a non-placeholder STASH_PASSWORD or STASH_PASSWORD_HASH")
 		}
 		var err error
-		pwHash, err = crypto.HashPassword(pw)
+		pwHash, err = crypto.HashConfiguredPassword(pw, secret)
 		if err != nil {
 			return Config{}, err
 		}

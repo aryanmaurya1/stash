@@ -88,12 +88,27 @@ func OpenWithAAD(key, data, aad []byte) ([]byte, error) {
 	return g.Open(nil, data[:g.NonceSize()], data[g.NonceSize():], aad)
 }
 
-// HashPassword hashes pw with salted PBKDF2-SHA256 and returns "pbkdf2$iter$salt$hash" (base64).
+// HashPassword hashes pw with randomly salted PBKDF2-SHA256 and returns "pbkdf2$iter$salt$hash" (base64).
 func HashPassword(pw string) (string, error) {
 	salt := make([]byte, 16)
 	if _, err := rand.Read(salt); err != nil {
 		return "", err
 	}
+	return hashPasswordSalted(pw, salt)
+}
+
+// HashConfiguredPassword hashes a password supplied in configuration. The salt is derived from the
+// master secret rather than random, so the result is unique to this install but stable across
+// restarts and only changes when the password (or secret) does.
+func HashConfiguredPassword(pw, secret string) (string, error) {
+	salt, err := hkdf.Key(sha256.New, []byte(secret), nil, "stash-password-salt-v1", 16)
+	if err != nil {
+		return "", err
+	}
+	return hashPasswordSalted(pw, salt)
+}
+
+func hashPasswordSalted(pw string, salt []byte) (string, error) {
 	dk, err := pbkdf2.Key(sha256.New, pw, salt, pbkdf2Iter, 32)
 	if err != nil {
 		return "", err

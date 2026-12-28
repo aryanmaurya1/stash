@@ -1,6 +1,7 @@
 package store
 
 import (
+	"database/sql"
 	"errors"
 	"strings"
 	"time"
@@ -43,6 +44,35 @@ func (s *Store) ValidSession(idHash, user string) bool {
 		return false
 	}
 	return true
+}
+
+// SyncCredentialTag revokes every session if tag differs from the one recorded on the previous start,
+// so changing the login password signs out all devices. It returns how many sessions were revoked.
+func (s *Store) SyncCredentialTag(tag string) (int64, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+
+	var prev string
+	err = tx.QueryRow(`SELECT value FROM meta WHERE key='credential_tag'`).Scan(&prev)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+	if err == nil && prev == tag {
+		return 0, nil
+	}
+	res, err := tx.Exec(`DELETE FROM sessions`)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`INSERT INTO meta(key, value) VALUES('credential_tag', ?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, tag); err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return n, tx.Commit()
 }
 
 // DeleteSession revokes a single session by its full HMAC hash.

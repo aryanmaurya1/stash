@@ -71,6 +71,12 @@ func New(user, pwHash string, macKey []byte, sessions SessionStore, trustedProxy
 	}
 }
 
+// CredentialTag returns a keyed fingerprint of the configured username and password hash. It changes
+// whenever either does, letting the store drop sessions opened with the previous credentials.
+func (a *Auth) CredentialTag() string {
+	return a.hashToken("credential\x00" + a.user + "\x00" + a.pwHash)
+}
+
 // User returns the configured login username.
 func (a *Auth) User() string {
 	return a.user

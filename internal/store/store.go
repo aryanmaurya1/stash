@@ -119,6 +119,15 @@ func New(dataDir string, key []byte) (*Store, error) {
 	}
 	_, _ = db.Exec(`CREATE INDEX IF NOT EXISTS idx_item_files_item ON item_files(item_id, ord)`)
 
+	_, err = db.Exec(`CREATE TABLE IF NOT EXISTS meta (
+		key TEXT PRIMARY KEY,
+		value TEXT NOT NULL
+	)`)
+	if err != nil {
+		db.Close()
+		return nil, err
+	}
+
 	_ = os.Chmod(dbPath, 0o600)
 	st := &Store{
 		db:        db,
