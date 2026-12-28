@@ -7,16 +7,16 @@
 Self-hosted, single-user encrypted vault for **snippets**, **Markdown notes**, **masked secrets**, and **files/folders** that you can reach from any device. Built with Go, pure-Go SQLite, and an embedded mobile-first Svelte 5 + Vite + TypeScript frontend — zero external CDN assets, single static binary.
 
 ## Features
-- **Encrypted at rest:** Text items, files, titles, filenames, tags, and session labels are encrypted with **AES-256-GCM** using HKDF-SHA256 derived keys and per-item/per-blob AAD. Uploads are encrypted as they arrive and never written to disk in plain text. Item types, sizes, and timestamps are not encrypted. Files are stream-encrypted in 64 KiB chunks (`STSH1`), supporting HTTP `Range` seeking and random-offset `ReadAt` in constant memory; truncated files are detected and refused.
+- **Encrypted at rest:** Text items, files, titles, filenames, tags, and session labels are encrypted with **AES-256-GCM** using HKDF-SHA256 derived keys and per-item/per-blob AAD. Uploads are encrypted as they arrive and never written to disk in plain text. Item types, sizes, and timestamps are not encrypted. Files are stream-encrypted in 64 KiB chunks (`STSH1`), supporting HTTP `Range` seeking and random-offset `ReadAt` in constant memory; truncated files are detected and refused. A text item that can no longer be decrypted is marked as damaged and can be deleted; the rest of the vault keeps working.
 - **Masked secrets & auto-hide:** Secret items are never embedded in the feed HTML DOM; plaintext is fetched on demand (`GET /api/items/{id}/body`) only when revealed/copied (burn-after-read items require `POST`, so a link on another site cannot destroy them), and revealed secrets automatically re-mask after 30 seconds or when switching browser tabs.
 - **Lifecycle controls (TTL & Burn-after-reading):** Optional auto-expiration presets (`15m`, `1h`, `24h`, `7d`) with background and on-access purging of expired rows, encrypted blobs, and thumbnails, plus **Burn-on-first-read** self-destruct mode.
-- **Search, filters & views:** Search titles, filenames, tags, and text; filter by type or smart file section (images, docs, media, archives); pin items to the top; switch between a card and a table view and between dark and light mode. Shortcuts: `/` focuses search, `N` opens a new entry, `Ctrl+Enter` saves.
+- **Search, filters & views:** Search titles, filenames, tags, and text; filter by type or smart file section (images, docs, media, archives); pin items to the top; switch between a card and a table view and between dark and light mode. Shortcuts: `/` focuses search, `N` opens a new entry, `Ctrl+Enter` saves, `Esc` closes a dialog. Closing the composer keeps your draft until you save or discard it, log out, or leave the page, and a draft or an open edit survives an expired session.
 - **Tags, sorting & interactive Markdown checklists:** Organize items with `#tags`, sort by newest/updated/oldest/size/title, preview GFM Markdown live while writing/editing, copy individual code blocks, and toggle `- [ ]` task checkboxes directly in rendered notes.
 - **Fast media, PDF, code & `.zip` archive previews:** Images render encrypted-at-rest JPEG thumbnails (`GET /api/items/{id}/thumb`) and open in an in-app `<dialog>` lightbox. Audio, video, inline PDFs, 50+ source/config formats (`Dockerfile`, `.go`, `.py`, `.ts`, `.sql`, `.yaml`, `.env`, etc.), and encrypted `.zip` archives (browsable file tree with single-entry downloads) preview directly in the feed.
 - **Files, folders, multi-file bundle cards & clipboard paste:** Drag-and-drop files or folders anywhere on the page, upload multiple files together into a single bundle card (with image gallery, per-file preview/download, and one-click `.zip` download), or press `Ctrl+V` to paste screenshots.
 - **QR code transfer & bot-safe share links:** Pure-Go SVG QR code modal for instant monitor-to-phone scanning, plus share links limited by time (15 minutes to 7 days) and views (single-use by default) (`/s/{token}`, 128-bit random tokens stored only as keyed hashes) protected against chat link-preview bots. A single-use link is spent once its download starts; if that download is interrupted, a burn-after-read item stays in your vault so you can share it again.
-- **PWA Web Share Target:** Share text, links, or photos/files straight from mobile apps via the PWA OS share sheet.
-- **Vault status, sessions & encrypted backup:** Inspect storage usage, view/revoke active device sessions and public share links, and download atomic encrypted `.zip` backups (`VACUUM INTO` snapshot + encrypted blobs).
+- **PWA Web Share Target:** Share text, links, or photos/files straight from mobile apps via the PWA OS share sheet. Stash tells you if something did not fit in the upload limit. If you are signed out, shared text waits until you sign in; shared files have to be shared again.
+- **Vault status, sessions & encrypted backup:** Inspect storage usage, view/revoke active device sessions and public share links, and download atomic encrypted `.zip` backups (`VACUUM INTO` snapshot + encrypted blobs). If a file cannot be read, the download fails instead of leaving it out.
 - **Authentication & security:**
   - Salted PBKDF2-SHA256 (`600,000` iterations) with constant-time verification.
   - Server-side revocable sessions stored in SQLite (`HttpOnly`, `SameSite=Lax`, `Secure` over HTTPS) that expire after 7 days. Changing the username or password signs out every device on the next start.
@@ -44,7 +44,7 @@ Then edit [scripts/run.ps1](scripts/run.ps1) (Windows) or [scripts/run.sh](scrip
 | `STASH_USER` | no | `admin` | Login username. |
 | `STASH_ADDR` | no | `127.0.0.1:8080` | Listen address (`0.0.0.0:8080` only on a trusted LAN). |
 | `STASH_DATA` | no | `data` | Data directory: `stash.db` (`0600`), encrypted `blobs/`, uploads in progress in `incoming/` (also encrypted), and `stash.lock`. Only one Stash process can use it at a time. |
-| `STASH_MAX_UPLOAD_MB` | no | `100` | Maximum size (positive integer, in MiB) of an uploaded file, bundle, or folder. Behind a reverse proxy, its body limit applies too (`max_size` in [deploy/Caddyfile](deploy/Caddyfile)). |
+| `STASH_MAX_UPLOAD_MB` | no | `100` | Maximum size (positive integer, in MiB) of an uploaded file, bundle, or folder. Behind a reverse proxy, its body limit applies too (`max_size` in [deploy/Caddyfile](deploy/Caddyfile)). An upload may take as long as it needs, but is stopped after 2 minutes without any data. |
 | `STASH_TRUSTED_PROXY` | no | `127.0.0.1,::1` | Comma-separated trusted proxy IPs/CIDRs (or `none` to disable) for `X-Forwarded-For`, `Forwarded`, and `X-Forwarded-Proto`. Set this when running in [Docker](#docker). |
 | `STASH_NEW_SECRET` | no | — | Only read by `stash rotate-secret`: the replacement for `STASH_SECRET`. |
 
@@ -52,9 +52,11 @@ Then edit [scripts/run.ps1](scripts/run.ps1) (Windows) or [scripts/run.sh](scrip
 ```
 main.go                  entrypoint: starts the HTTP server, or runs `stash rotate-secret`
 web/                     embedded Svelte 5 + Vite + TypeScript mobile-first frontend, icons & PWA manifest
+  tests/                 unit tests and browser tests
 internal/
   config/                environment variable loading & validation
   crypto/                HKDF-SHA256, AES-256-GCM (AAD + 64 KiB seekable/ReadAt streams), PBKDF2
+  markdown/              safe Markdown rendering & task checkboxes
   media/                 pure-Go bilinear JPEG thumbnailer, safe preview MIME & smart file sections
   qr/                    pure-Go ISO/IEC 18004 SVG QR code encoder
   auth/                  login, revocable sessions, trusted proxy IP/HTTPS, rate limiting, CSRF
@@ -71,10 +73,13 @@ re-design/               UI mockups and design prompts
 ```bash
 npm --prefix web ci
 npm --prefix web run check
+npm --prefix web test
 npm --prefix web run build
 go test -v ./...
 go vet ./...
+npm --prefix web run test:ui
 ```
+The last command replays UI scenarios in headless Chrome or Chromium against a temporary vault. Set `CHROME` to the browser's path if it is not found. The two frontend test commands need Node.js 22.18 or newer.
 
 ## Docker
 Put the secrets in a `.env` file, which git and the image build both ignore. Keep a copy of it: a container started with a different `STASH_SECRET` refuses to open the existing data.
