@@ -1,10 +1,12 @@
-.git
-data/
-dist/
-*.exe
-run.ps1
-run.sh
-docs/
-.env
+# Allow only what the build needs, so local files such as edited run scripts, .env, or a data
+# directory can never end up in an image layer.
+*
+!go.mod
+!go.sum
+!main.go
+!internal/
+!web/
 web/node_modules/
 web/dist/
+**/.env
+**/.env.*
