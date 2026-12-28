@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -46,6 +47,20 @@ func upload(t *testing.T, st *Store, name, body string) *Upload {
 		t.Fatal(err)
 	}
 	return u
+}
+
+func readBlob(t *testing.T, st *Store, name string) string {
+	t.Helper()
+	rc, _, err := st.OpenBlob(name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rc.Close()
+	b, err := io.ReadAll(rc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 // filesContaining returns the files under dir whose raw bytes include any of the markers.
@@ -307,5 +322,88 @@ func TestInterruptedUploadsAreClearedOnStart(t *testing.T) {
 	mustOpen(t, dir, testSecret)
 	if n := countFiles(t, filepath.Join(dir, "incoming")); n != 0 {
 		t.Fatalf("%d leftovers after restart", n)
+	}
+}
+
+func TestRekey(t *testing.T) {
+	const newSecret = "a-brand-new-secret-0123456789abcdef"
+	newKey, _ := crypto.DeriveKeys(newSecret)
+	dir := t.TempDir()
+	st := mustOpen(t, dir, testSecret)
+	big := strings.Repeat("0123456789abcdef", 3*crypto.StreamChunkSize/16) // ends on a chunk boundary
+	textID, _ := st.AddTextOpts(TypeSecret, "T", "text body", ItemOpts{Tags: []string{"tag"}, BurnAfterRead: true})
+	fileID, _ := st.AddUpload("F", upload(t, st, "f.bin", big), ItemOpts{})
+	bundleID, _ := st.AddUploadBundle("B", []*Upload{upload(t, st, "a.txt", "AAA"), upload(t, st, "b.txt", "")}, ItemOpts{})
+	goneID, _ := st.AddUpload("Gone", upload(t, st, "gone.bin", "x"), ItemOpts{})
+	gone, _ := st.Get(goneID)
+	st.removeBlobFiles(gone.BlobName)
+	tok, _, err := st.CreateShare(fileID, time.Hour, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldFile, _ := st.Get(fileID)
+	stray := filepath.Join(dir, "blobs", "stray.txt")
+	if err := os.WriteFile(stray, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := st.Rekey(newKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := (RekeyResult{Items: 4, Files: 3, MissingFiles: 1, RevokedShares: 1, Unreferenced: 1}); res != want {
+		t.Fatalf("result %+v, want %+v", res, want)
+	}
+	st.Close()
+
+	if _, err := openStore(t, dir, testSecret); !errors.Is(err, ErrWrongSecret) {
+		t.Fatalf("old secret still accepted: %v", err)
+	}
+	st = mustOpen(t, dir, newSecret)
+	text, err1 := st.Get(textID)
+	file, err2 := st.Get(fileID)
+	bundle, err3 := st.Get(bundleID)
+	kept, err4 := st.Get(goneID)
+	if err := errors.Join(err1, err2, err3, err4); err != nil {
+		t.Fatal(err)
+	}
+	if text.Title != "T" || text.Body != "text body" || !text.BurnAfterRead || text.Tags[0] != "tag" || file.Filename != "f.bin" || kept.Title != "Gone" {
+		t.Fatalf("items changed: %+v %+v %+v", text, file, kept)
+	}
+	if readBlob(t, st, file.BlobName) != big || readBlob(t, st, bundle.Files[0].BlobName) != "AAA" || readBlob(t, st, bundle.Files[1].BlobName) != "" || bundle.Files[1].Filename != "b.txt" {
+		t.Fatal("file contents changed")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "blobs", oldFile.BlobName)); !os.IsNotExist(err) {
+		t.Fatal("file encrypted with the old secret was left behind")
+	}
+	if _, err := os.Stat(stray); err != nil {
+		t.Fatal("a file that belongs to no item was deleted")
+	}
+	if _, _, err := st.InspectShare(tok); err == nil {
+		t.Fatal("share link survived a secret change")
+	}
+}
+
+func TestFailedRekeyLeavesVaultUsable(t *testing.T) {
+	newKey, _ := crypto.DeriveKeys("a-brand-new-secret-0123456789abcdef")
+	dir := t.TempDir()
+	st := mustOpen(t, dir, testSecret)
+	goodID, _ := st.AddUpload("Good", upload(t, st, "good.bin", "good"), ItemOpts{})
+	badID, _ := st.AddUpload("Bad", upload(t, st, "bad.bin", "bad"), ItemOpts{})
+	bad, _ := st.Get(badID)
+	if err := os.Truncate(filepath.Join(dir, "blobs", bad.BlobName), 30); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.Rekey(newKey); !errors.Is(err, crypto.ErrStreamDamaged) {
+		t.Fatalf("got %v, want ErrStreamDamaged", err)
+	}
+	st.Close()
+	if n := countFiles(t, filepath.Join(dir, "blobs")); n != 2 {
+		t.Fatalf("%d files in blobs after a failed rekey, want the 2 originals", n)
+	}
+	st = mustOpen(t, dir, testSecret)
+	good, err := st.Get(goodID)
+	if err != nil || good.Title != "Good" || readBlob(t, st, good.BlobName) != "good" {
+		t.Fatalf("vault unusable after a failed rekey: %+v %v", good, err)
 	}
 }

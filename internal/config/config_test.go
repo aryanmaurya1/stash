@@ -32,3 +32,25 @@ func TestPasswordHashStableAcrossRestarts(t *testing.T) {
 		t.Fatal("hash is not salted per install")
 	}
 }
+
+func TestLoadRotation(t *testing.T) {
+	const old, strong = "old-secret-0123456789", "new-secret-0123456789-0123456789ab"
+	for name, tc := range map[string]struct {
+		secret, next string
+		ok           bool
+	}{
+		"valid":              {old, strong, true},
+		"no current secret":  {"", strong, false},
+		"no new secret":      {old, "", false},
+		"new secret short":   {old, "only-20-characters-x", false},
+		"placeholder":        {old, "<output-of-openssl-rand-hex-32-xxxx>", false},
+		"unchanged":          {strong, strong, false},
+		"both too short yet": {"short", "short", false},
+	} {
+		t.Setenv("STASH_SECRET", tc.secret)
+		t.Setenv("STASH_NEW_SECRET", tc.next)
+		if _, err := LoadRotationFromEnv(); (err == nil) != tc.ok {
+			t.Errorf("%s: err=%v, want ok=%v", name, err, tc.ok)
+		}
+	}
+}

@@ -1,7 +1,8 @@
 # Stash launcher. Replace the placeholder values below.
 
-# REQUIRED: master key for encryption + session signing (>=16 chars). Losing it makes data unrecoverable.
-$env:STASH_SECRET = "<long-random-string-at-least-16-chars>"
+# REQUIRED: master key for encryption + session signing. Losing it makes data unrecoverable.
+# Generate it with: openssl rand -hex 32
+$env:STASH_SECRET = "<output-of-openssl-rand-hex-32>"
 
 # REQUIRED (one of): plaintext password, or a PBKDF2 password hash
 $env:STASH_PASSWORD = "<your-password>"

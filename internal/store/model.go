@@ -1,5 +1,5 @@
-// Package store manages Stash's SQLite database, AES-256-GCM encrypted text rows,
-// chunk-encrypted file/bundle blobs, cached thumbnails, sessions, shares, and backups.
+// Package store manages Stash's SQLite database, AES-256-GCM encrypted text and metadata,
+// chunk-encrypted file/bundle blobs, cached thumbnails, sessions, shares, backups, and secret rotation.
 package store
 
 import (

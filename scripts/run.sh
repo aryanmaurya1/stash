@@ -2,8 +2,9 @@
 # Stash launcher. Replace the placeholder values below.
 set -euo pipefail
 
-# REQUIRED: master key for encryption + session signing (>=16 chars). Losing it makes data unrecoverable.
-export STASH_SECRET="<long-random-string-at-least-16-chars>"
+# REQUIRED: master key for encryption + session signing. Losing it makes data unrecoverable.
+# Generate it with: openssl rand -hex 32
+export STASH_SECRET="<output-of-openssl-rand-hex-32>"
 
 # REQUIRED (one of): plaintext password, or a PBKDF2 password hash
 export STASH_PASSWORD="<your-password>"
