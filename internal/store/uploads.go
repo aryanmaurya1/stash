@@ -58,8 +58,8 @@ func (u *Upload) open() (io.ReadCloser, error) {
 	return sr, nil
 }
 
-// ZipUploads packs uploads into one encrypted .zip upload under the given entry names, skipping
-// unusable and duplicate names. The archive is encrypted as it is produced.
+// ZipUploads packs uploads into one encrypted .zip upload under the given entry names. Unusable names
+// become "file", and names that end up the same get a number. The archive is encrypted as it is produced.
 func (s *Store) ZipUploads(filename string, names []string, uploads []*Upload) (*Upload, error) {
 	if len(names) != len(uploads) {
 		return nil, errors.New("each upload needs a name")
@@ -67,14 +67,13 @@ func (s *Store) ZipUploads(filename string, names []string, uploads []*Upload) (
 	pr, pw := io.Pipe()
 	go func() {
 		zw := zip.NewWriter(pw)
-		seen := map[string]bool{}
+		seen := map[string]int{}
 		for i, u := range uploads {
 			name := SanitizeZipPath(names[i])
-			if name == "" || seen[name] {
-				continue
+			if name == "" {
+				name = "file"
 			}
-			seen[name] = true
-			if err := addToZip(zw, name, u); err != nil {
+			if err := addToZip(zw, uniqueZipEntryName(seen, name), u); err != nil {
 				pw.CloseWithError(err)
 				return
 			}

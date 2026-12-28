@@ -38,11 +38,24 @@ func SanitizeFilename(name string) string {
 		name = name[i+1:]
 	}
 	name = strings.TrimSpace(unsafeChars.ReplaceAllString(name, "_"))
-	name = strings.Trim(name, ".")
+	name = strings.TrimRight(name, ". ")
 	if name == "" {
 		name = "file"
 	}
-	return TruncateRunes(name, 200)
+	return truncateFilename(name, 200)
+}
+
+// truncateFilename shortens a filename to maxRunes but keeps its extension.
+func truncateFilename(name string, maxRunes int) string {
+	ext := filepath.Ext(name)
+	extLen := utf8.RuneCountInString(ext)
+	if extLen > 20 || extLen >= maxRunes {
+		return TruncateRunes(name, maxRunes)
+	}
+	if utf8.RuneCountInString(name) <= maxRunes {
+		return name
+	}
+	return TruncateRunes(strings.TrimSuffix(name, ext), maxRunes-extLen) + ext
 }
 
 // SanitizeZipPath makes a client-supplied relative path safe for a zip entry
@@ -250,8 +263,8 @@ func (s *Store) ReadFile(it *Item) ([]byte, error) {
 	return io.ReadAll(rc)
 }
 
-func uniqueZipEntryName(seen map[string]int, filename string) string {
-	clean := SanitizeFilename(filename)
+// uniqueZipEntryName returns clean, or clean with a number added if seen already has it.
+func uniqueZipEntryName(seen map[string]int, clean string) string {
 	n := seen[clean]
 	seen[clean] = n + 1
 	if n == 0 {
@@ -259,6 +272,9 @@ func uniqueZipEntryName(seen map[string]int, filename string) string {
 	}
 	ext := filepath.Ext(clean)
 	base := strings.TrimSuffix(clean, ext)
+	if base == "" || strings.HasSuffix(base, "/") {
+		base, ext = clean, "" // a dotfile such as .env has no extension
+	}
 	candidate := fmt.Sprintf("%s (%d)%s", base, n+1, ext)
 	for seen[candidate] > 0 {
 		n++
@@ -296,7 +312,7 @@ func (s *Store) WriteBundleZip(w io.Writer, it *Item) error {
 			_ = zw.Close()
 			return err
 		}
-		entryName := uniqueZipEntryName(seen, bf.Filename)
+		entryName := uniqueZipEntryName(seen, SanitizeFilename(bf.Filename))
 		dst, err := zw.CreateHeader(&zip.FileHeader{
 			Name:     entryName,
 			Method:   zipMethodForFile(entryName),

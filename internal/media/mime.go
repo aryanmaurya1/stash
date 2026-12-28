@@ -17,7 +17,7 @@ const (
 // to a UI kind and an explicit safe Content-Type so http.ServeContent never sniffs HTML.
 func PreviewMIME(filename string) (kind, contentType string) {
 	base := strings.ToLower(filepath.Base(filename))
-	switch base {
+	switch strings.TrimPrefix(base, ".") {
 	case "dockerfile", "makefile", "caddyfile", "procfile", "vagrantfile", "gemfile", "rakefile",
 		"kubeconfig", "config", "hosts", "license", "readme", "changelog",
 		"env", "gitignore", "gitattributes", "dockerignore", "editorconfig", "bashrc", "zshrc", "profile":

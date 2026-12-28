@@ -19,6 +19,10 @@ func TestSanitizeFilename(t *testing.T) {
 		"id_ed25519":       "id_ed25519",
 		"..":               "file",
 		"":                 "file",
+		".env":             ".env",
+		"dir/.gitignore":   ".gitignore",
+		"notes. .":         "notes",
+		" . ":              "file",
 	} {
 		if got := SanitizeFilename(in); got != want {
 			t.Errorf("%q: got %q want %q", in, got, want)
@@ -28,6 +32,14 @@ func TestSanitizeFilename(t *testing.T) {
 	trunc := SanitizeFilename(longUTF8)
 	if !utf8.ValidString(trunc) || utf8.RuneCountInString(trunc) != 200 {
 		t.Fatalf("rune truncation failed: valid=%v runes=%d", utf8.ValidString(trunc), utf8.RuneCountInString(trunc))
+	}
+	for _, ext := range []string{".zip", ".ünï"} {
+		if got := SanitizeFilename(longUTF8 + ext); utf8.RuneCountInString(got) != 200 || !strings.HasSuffix(got, "🔒"+ext) {
+			t.Errorf("a long name lost its %s extension: ...%q", ext, got[len(got)-10:])
+		}
+	}
+	if got := SanitizeFilename("." + strings.Repeat("x", 300)); utf8.RuneCountInString(got) != 200 {
+		t.Errorf("a long dotfile name was not shortened: %d", len(got))
 	}
 }
 
