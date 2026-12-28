@@ -1,6 +1,7 @@
 package server
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -132,8 +133,13 @@ func (a *App) createFolder(w http.ResponseWriter, r *http.Request, received uplo
 func (a *App) item(w http.ResponseWriter, r *http.Request) *store.Item {
 	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
 	if err == nil {
-		if it, err := a.store.Get(id); err == nil {
+		it, err := a.store.Get(id)
+		if err == nil {
 			return it
+		}
+		if errors.Is(err, store.ErrDamaged) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return nil
 		}
 	}
 	http.NotFound(w, r)
@@ -605,11 +611,18 @@ func (a *App) pin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) delete(w http.ResponseWriter, r *http.Request) {
-	it := a.item(w, r)
-	if it == nil {
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil {
+		http.NotFound(w, r)
 		return
 	}
-	if err := a.store.Delete(it.ID); err != nil {
+	// Not looked up with a.item first: an item too damaged to read must still be deletable.
+	err = a.store.Delete(id)
+	if errors.Is(err, sql.ErrNoRows) {
+		http.NotFound(w, r)
+		return
+	}
+	if err != nil {
 		log.Println("delete:", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return

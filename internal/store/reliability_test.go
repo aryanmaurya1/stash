@@ -3,6 +3,8 @@ package store
 import (
 	"archive/zip"
 	"bytes"
+	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -161,6 +163,47 @@ func TestIncompleteBundleZipIsInvalid(t *testing.T) {
 	}
 	if _, err := zip.NewReader(bytes.NewReader(out.Bytes()), int64(out.Len())); err == nil {
 		t.Error("incomplete bundle opens as a valid zip")
+	}
+}
+
+func TestDamagedItemIsListedAndDeletable(t *testing.T) {
+	st := mustOpen(t, t.TempDir(), testSecret)
+	good, _ := st.AddText(TypeNote, "good", "fine")
+	for _, typ := range []string{TypeSnippet, TypeNote, TypeSecret} {
+		id, _ := st.AddTextOpts(typ, "bad", "lost", ItemOpts{BurnAfterRead: typ == TypeSecret})
+		if _, err := st.db.Exec(`UPDATE items SET body_enc=zeroblob(60) WHERE id=?`, id); err != nil {
+			t.Fatal(err)
+		}
+		items, _, err := st.List("", "", 10, 0)
+		if err != nil || len(items) != 2 {
+			t.Fatalf("%s: one damaged item broke the list: %d items, err=%v", typ, len(items), err)
+		}
+		if bad := items[0]; !bad.Damaged || bad.Title != "bad" || bad.Body != "" || items[1].Damaged || items[1].Body != "fine" {
+			t.Errorf("%s: listed as %+v and %+v", typ, items[0], items[1])
+		}
+		if tc := st.FilteredTypeCounts("", ""); tc.All != 2 {
+			t.Errorf("%s: counted %d items, listed 2", typ, tc.All)
+		}
+
+		// Nothing may read it as empty text, overwrite it, or burn it unread.
+		if _, err := st.Get(id); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: Get: %v", typ, err)
+		}
+		if err := st.Update(id, "t", "new"); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: Update: %v", typ, err)
+		}
+		if _, _, err := st.BeginBurn(id); !errors.Is(err, ErrDamaged) {
+			t.Errorf("%s: BeginBurn: %v", typ, err)
+		}
+		if err := st.Delete(id); err != nil {
+			t.Errorf("%s: damaged item cannot be deleted: %v", typ, err)
+		}
+		if err := st.Delete(id); !errors.Is(err, sql.ErrNoRows) {
+			t.Errorf("%s: deleting it again: %v", typ, err)
+		}
+	}
+	if it, err := st.Get(good); err != nil || it.Body != "fine" {
+		t.Fatalf("good item: %+v, %v", it, err)
 	}
 }
 

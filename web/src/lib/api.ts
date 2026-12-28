@@ -31,6 +31,8 @@ export interface VaultItem {
   tags: string[];
   pinned: boolean;
   qrFits: boolean;
+  /** The text cannot be decrypted; the item can only be deleted. */
+  damaged?: boolean;
 }
 
 export interface TypeCounts {

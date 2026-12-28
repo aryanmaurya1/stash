@@ -2,7 +2,9 @@ package server
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/binary"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -12,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"stash/internal/store"
@@ -102,6 +105,66 @@ func TestFailedBackupIsAnError(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 500 || resp.Header.Get("Content-Disposition") != "" {
 		t.Errorf("backup that could not start: %d, %q", resp.StatusCode, resp.Header.Get("Content-Disposition"))
+	}
+}
+
+// damageItem overwrites the encrypted text of an item the way a disk error might.
+func damageItem(t *testing.T, dir string, id int64) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "stash.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`UPDATE items SET body_enc=zeroblob(60) WHERE id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDamagedItemInAPI(t *testing.T) {
+	a, dir := testApp(t)
+	srv := a.Routes()
+	c := login(t, srv)
+	if _, err := a.store.AddText(store.TypeNote, "good", "fine"); err != nil {
+		t.Fatal(err)
+	}
+	id, _ := a.store.AddText(store.TypeNote, "bad", "lost")
+	tok := addShare(t, a, id, 0)
+	damageItem(t, dir, id)
+
+	w := do(srv, c, "GET", "/api/items", nil, "")
+	var list struct {
+		Items []struct {
+			ID      int64
+			Title   string
+			Damaged bool
+		}
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &list); w.Code != 200 || err != nil || len(list.Items) != 2 {
+		t.Fatalf("feed with a damaged item: %d %s", w.Code, w.Body)
+	}
+	for _, it := range list.Items {
+		if it.Damaged != (it.ID == id) {
+			t.Errorf("item %q: damaged=%v", it.Title, it.Damaged)
+		}
+	}
+	base := fmt.Sprintf("/api/items/%d", id)
+	for _, path := range []string{"/body", "/qr"} {
+		if w := do(srv, c, "GET", base+path, nil, ""); w.Code != 422 || !strings.Contains(w.Body.String(), "damaged") {
+			t.Errorf("GET %s of a damaged item: %d %s", path, w.Code, w.Body)
+		}
+	}
+	if w := do(srv, c, "POST", base+"/edit", []byte("title=t&body=new"), "application/x-www-form-urlencoded"); w.Code != 422 {
+		t.Errorf("editing a damaged item: %d", w.Code)
+	}
+	if w := do(srv, nil, "POST", "/api/shares/"+tok+"/consume", nil, ""); w.Code < 400 {
+		t.Errorf("share of a damaged item was served as %s", w.Body)
+	}
+	if w := do(srv, c, "POST", base+"/delete", nil, ""); w.Code >= 400 {
+		t.Errorf("deleting a damaged item: %d", w.Code)
+	}
+	if w := do(srv, c, "POST", base+"/delete", nil, ""); w.Code != 404 {
+		t.Errorf("deleting it again: %d", w.Code)
 	}
 }
 

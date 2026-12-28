@@ -688,7 +688,12 @@
 
 {#snippet bodyBlock(it: VaultItem)}
   {@const rev = revealedSecrets[it.id]}
-  {#if it.burnAfterRead && !rev?.burned}
+  {#if it.damaged}
+    <div class="burn-banner">
+      <strong>Damaged:</strong>
+      this item's encrypted text cannot be read. Restore it from a backup, or delete it.
+    </div>
+  {:else if it.burnAfterRead && !rev?.burned}
     <div class="burn-banner">
       <strong>Burn-after-reading:</strong>
       {it.type === 'file' || it.type === 'bundle' ? 'Downloading' : 'Revealing or copying'}
@@ -855,7 +860,9 @@
 {#snippet actionButtons(it: VaultItem, iconOnly = false)}
   {@const rev = revealedSecrets[it.id]}
   {@const cKey = `item:${it.id}`}
-  {#if it.type === 'file' || it.type === 'bundle'}
+  {#if it.damaged}
+    <!-- nothing but Delete works -->
+  {:else if it.type === 'file' || it.type === 'bundle'}
     {#if it.burnAfterRead}
       <button
         type="button"
@@ -974,7 +981,7 @@
     </button>
   {/if}
 
-  {#if !rev?.burned}
+  {#if !rev?.burned && !it.damaged}
     <button
       type="button"
       class="icon-btn"
@@ -1049,7 +1056,9 @@
         </svg>
       </button>
     {/if}
+  {/if}
 
+  {#if !rev?.burned}
     <button
       type="button"
       class="icon-btn danger"

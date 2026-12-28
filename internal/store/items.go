@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"regexp"
 	"sort"
 	"strings"
@@ -206,7 +207,8 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 	if it.Type != TypeFile && it.Type != TypeBundle && enc != nil {
 		pt, err := crypto.OpenWithAAD(s.key, enc, itemAAD(it.ID, it.Type))
 		if err != nil {
-			return nil, err
+			log.Printf("cannot decrypt item %d: %v", it.ID, err)
+			it.Damaged = true
 		}
 		it.Body = string(pt)
 	}
@@ -255,6 +257,9 @@ func (s *Store) Get(id int64) (*Item, error) {
 	it, err := s.scan(s.db.QueryRow(`SELECT `+cols+` FROM items WHERE id=?`, id))
 	if err != nil {
 		return nil, err
+	}
+	if it.Damaged {
+		return nil, ErrDamaged
 	}
 	if it.Type == TypeBundle {
 		if err := s.loadBundleFiles([]*Item{it}); err != nil {

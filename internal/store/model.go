@@ -3,11 +3,16 @@
 package store
 
 import (
+	"errors"
 	"io"
 	"time"
 
 	"stash/internal/media"
 )
+
+// ErrDamaged means an item's text cannot be decrypted. Such items are listed so they can be found and
+// deleted, but nothing else can be done with them.
+var ErrDamaged = errors.New("this item is damaged and cannot be decrypted; it can only be deleted")
 
 // Item type identifiers persisted in SQLite.
 const (
@@ -57,6 +62,7 @@ type Item struct {
 	BurnAfterRead bool
 	Tags          []string
 	Pinned        bool
+	Damaged       bool // Body could not be decrypted; see ErrDamaged
 }
 
 // ItemOpts configures optional lifecycle and tag metadata on item creation.

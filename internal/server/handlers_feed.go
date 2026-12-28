@@ -41,6 +41,7 @@ type apiVaultItem struct {
 	BurnAfterRead bool            `json:"burnAfterRead"`
 	Tags          []string        `json:"tags"`
 	Pinned        bool            `json:"pinned"`
+	Damaged       bool            `json:"damaged,omitempty"`
 	QRFits        bool            `json:"qrFits"`
 }
 
@@ -81,11 +82,12 @@ func toAPIVaultItem(it *store.Item) apiVaultItem {
 		BurnAfterRead: it.BurnAfterRead,
 		Tags:          tags,
 		Pinned:        it.Pinned,
+		Damaged:       it.Damaged,
 	}
 	if !it.ExpiresAt.IsZero() {
 		out.ExpiresAt = it.ExpiresAt.UTC().Format(time.RFC3339)
 	}
-	if !it.BurnAfterRead {
+	if !it.BurnAfterRead && !it.Damaged {
 		switch it.Type {
 		case store.TypeSnippet:
 			out.Body = it.Body
