@@ -22,6 +22,7 @@
     type VaultItem,
   } from './lib/api';
   import { getPublicShareToken } from './lib/format';
+  import { isTextPaste } from './lib/paste';
   import { readSharedText, shareResultMessage } from './lib/shared';
   import { applyTheme, getInitialTheme, type Theme } from './lib/theme';
 
@@ -381,16 +382,18 @@
 
     const onPaste = async (e: ClipboardEvent) => {
       if (!authenticatedUser || publicShareToken) return;
-      const itemsList = Array.from(e.clipboardData?.items || []);
-      const files: File[] = [];
-      for (const it of itemsList) {
-        if (it.kind === 'file') {
-          const f = it.getAsFile();
-          if (f) files.push(new File([f], makePasteFilename(f), { type: f.type }));
-        }
-      }
-      if (!files.length) return;
+      const pasted = Array.from(e.clipboardData?.items || [])
+        .filter((it) => it.kind === 'file')
+        .map((it) => it.getAsFile())
+        .filter((f) => f !== null);
+      if (!pasted.length) return;
+      const inTextField =
+        e.target instanceof HTMLTextAreaElement ||
+        (e.target instanceof HTMLInputElement && /^(text|search|password)$/.test(e.target.type));
+      const text = e.clipboardData?.getData('text/plain') || '';
+      if (isTextPaste(text, pasted, inTextField)) return;
       e.preventDefault();
+      const files = pasted.map((f) => new File([f], makePasteFilename(f), { type: f.type }));
       const comp = await ensureComposerMounted();
       comp?.stageFiles(files);
       notify(files.length > 1 ? `Staged ${files.length} pasted files` : 'Staged pasted image');
@@ -443,10 +446,11 @@
     if (dragDepth === 0) globalDragging = false;
   }}
   ondrop={async (e) => {
-    if (!authenticatedUser || publicShareToken || !hasFilesDrag(e)) return;
-    e.preventDefault();
     dragDepth = 0;
     globalDragging = false;
+    if (!authenticatedUser || publicShareToken || !hasFilesDrag(e)) return;
+    if (e.defaultPrevented) return; // the composer's own drop area took the files
+    e.preventDefault();
     const comp = await ensureComposerMounted();
     await comp?.handleDataTransfer(e.dataTransfer);
     notify('Staged dropped file(s)');
@@ -491,7 +495,7 @@
       }
     }
 
-    if (!authenticatedUser || publicShareToken) return;
+    if (!authenticatedUser || publicShareToken || anyDialogOpen) return;
     const tag = (e.target as HTMLElement | null)?.tagName || '';
     const inField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
     if (!inField && !e.ctrlKey && !e.metaKey && !e.altKey) {

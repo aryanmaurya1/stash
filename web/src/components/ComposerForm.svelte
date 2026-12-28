@@ -397,8 +397,7 @@
         dragOver = false;
       }}
       ondrop={async (e) => {
-        e.preventDefault();
-        e.stopPropagation();
+        e.preventDefault(); // tells the page-wide drop handler that the files are taken
         dragOver = false;
         await handleDataTransfer(e.dataTransfer);
       }}
