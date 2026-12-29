@@ -43,7 +43,7 @@ func decodedSize(cfg image.Config) int64 {
 // MakeThumbnail decodes an image from r, downscales it to fit within 480px
 // (preserving aspect ratio), turns it upright, and encodes a lightweight JPEG thumbnail.
 // Returns (nil, false, nil) if the image format is unsupported, or if decoding it would need more
-// than maxDecodeBytes, so callers can fall back to serving the original.
+// than maxDecodeBytes.
 func MakeThumbnail(r io.ReadSeeker) ([]byte, bool, error) {
 	// Check the declared size first: a tiny compressed file can expand to gigabytes of pixels.
 	cfg, format, err := image.DecodeConfig(r)

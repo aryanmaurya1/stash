@@ -10,7 +10,7 @@ Stack: Go with `net/http`, SQLite (pure-Go `modernc.org/sqlite`), `goldmark` for
 3. **Crypto** (`internal/crypto`) – AES-256-GCM with a random nonce, bound to the item, file, or field it belongs to. Files use a chunked format (`STSH1`, 64 KiB chunks) that allows seeking and detects truncation. Passwords use PBKDF2-SHA256 with 600,000 iterations and a constant-time comparison.
 4. **Storage** (`internal/store`)
    - SQLite tables: `items`, `item_files` (files of a bundle), `sessions`, `shares`, and `meta`.
-   - Text, titles, filenames, tags, and session labels are encrypted. Item types, sizes, and timestamps are not. Search decrypts in Go, which is fine at single-user scale.
+   - Text, titles, filenames, tags, and session labels are encrypted. Item types, sizes, and timestamps are not. Search decrypts titles, filenames, and tags in Go, not the text, which is fine at single-user scale.
    - Files are encrypted as they arrive into `incoming/`, then moved to `blobs/<random-hex>.bin`. The original name is only metadata, so path traversal is impossible.
    - Filenames are cleaned of unsafe characters but keep a leading dot and their extension. Clashing names inside a folder or bundle archive get a number.
    - Items deleted while a backup is being written stay on disk until it is finished, so the backup is complete.

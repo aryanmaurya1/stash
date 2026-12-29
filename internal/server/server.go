@@ -127,6 +127,7 @@ func (a *App) Routes() http.Handler {
 	mux.HandleFunc("GET /api/items", a.auth.RequireAPI(a.apiListItems))
 	mux.HandleFunc("POST /api/items", a.auth.RequireAPI(a.create))
 	mux.HandleFunc("POST /api/markdown", a.auth.RequireAPI(a.previewMarkdown))
+	mux.HandleFunc("GET /api/items/{id}", a.auth.RequireAPI(a.apiGetItem))
 	mux.HandleFunc("GET /api/items/{id}/body", a.auth.RequireAPI(a.itemBody))
 	mux.HandleFunc("POST /api/items/{id}/body", a.auth.RequireAPI(a.burnItemBody))
 	mux.HandleFunc("GET /api/items/{id}/download", a.auth.RequireAPI(a.download))

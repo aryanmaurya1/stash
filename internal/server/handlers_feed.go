@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"stash/internal/markdown"
 	"stash/internal/media"
@@ -33,6 +34,7 @@ type apiVaultItem struct {
 	Size          int64           `json:"size"`
 	Body          string          `json:"body,omitempty"`
 	HTML          string          `json:"html,omitempty"`
+	Preview       string          `json:"preview,omitempty"`
 	MediaKind     string          `json:"mediaKind"`
 	IsZip         bool            `json:"isZip"`
 	Files         []apiBundleFile `json:"files,omitempty"`
@@ -61,6 +63,39 @@ func toAPIBundleFiles(files []store.ItemFile) []apiBundleFile {
 			IsZip:     strings.HasSuffix(strings.ToLower(f.Filename), ".zip"),
 		}
 	}
+	return out
+}
+
+// Text over longTextBytes is listed by its first previewBytes.
+const (
+	longTextBytes = 4 << 10
+	previewBytes  = 2 << 10
+)
+
+// textPreview returns the start of text, cut at the end of a line where possible.
+func textPreview(text string) string {
+	cut := previewBytes
+	if nl := strings.LastIndexByte(text[:cut], '\n'); nl > cut/2 {
+		return text[:nl]
+	}
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return text[:cut]
+}
+
+// toListItem is toAPIVaultItem with long text replaced by a preview. Body is left out rather than cut
+// short, so that nothing can copy or save the start of a text as if it were all of it.
+func toListItem(it *store.Item) apiVaultItem {
+	isText := it.Type == store.TypeSnippet || it.Type == store.TypeNote
+	if !isText || it.BurnAfterRead || it.Damaged || len(it.Body) <= longTextBytes {
+		return toAPIVaultItem(it)
+	}
+	short := *it
+	short.Body = textPreview(it.Body)
+	out := toAPIVaultItem(&short)
+	out.Preview, out.Body = out.Body, ""
+	out.QRFits = len(it.Body) <= qr.MaxBytes
 	return out
 }
 
@@ -228,7 +263,7 @@ func (a *App) apiListItems(w http.ResponseWriter, r *http.Request) {
 
 	apiItems := make([]apiVaultItem, len(items))
 	for i, it := range items {
-		apiItems[i] = toAPIVaultItem(it)
+		apiItems[i] = toListItem(it)
 	}
 
 	tc := a.store.FilteredTypeCounts(q, tag)
@@ -244,6 +279,14 @@ func (a *App) apiListItems(w http.ResponseWriter, r *http.Request) {
 		"page":    page,
 		"hasMore": hasMore,
 	})
+}
+
+// apiGetItem returns one item with its full text, which the list shortens. Like the list, it leaves out
+// the text of secrets and burn-after-read items.
+func (a *App) apiGetItem(w http.ResponseWriter, r *http.Request) {
+	if it := a.item(w, r); it != nil {
+		writeJSON(w, http.StatusOK, toAPIVaultItem(it))
+	}
 }
 
 func (a *App) previewMarkdown(w http.ResponseWriter, r *http.Request) {

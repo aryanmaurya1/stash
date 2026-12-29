@@ -866,7 +866,7 @@
                 bind:this={searchInputEl}
                 bind:value={searchQuery}
                 type="search"
-                placeholder="Search title, filename, tags, or text..."
+                placeholder="Search title, filename, or tags..."
                 aria-label="Search vault"
                 oninput={handleSearchInput}
               />

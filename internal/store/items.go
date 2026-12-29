@@ -182,6 +182,9 @@ func (s *Store) AddUploadBundle(title string, uploads []*Upload, opts ItemOpts) 
 
 const cols = `id,type,title,filename,size,body_enc,blob_name,created_at,pinned,expires_at,burn_after_read,tags,updated_at`
 
+// metaCols leaves out the encrypted text, for queries that only need to know about the items.
+var metaCols = strings.Replace(cols, "body_enc", "NULL", 1)
+
 func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 	var it Item
 	var enc []byte
@@ -204,15 +207,49 @@ func (s *Store) scan(row interface{ Scan(...any) error }) (*Item, error) {
 	it.Title = s.openField(itemField(it.ID, "title"), it.Title)
 	it.Filename = s.openField(itemField(it.ID, "filename"), it.Filename)
 	it.Tags = decodeTags(s.openField(itemField(it.ID, "tags"), rawTags))
-	if it.Type != TypeFile && it.Type != TypeBundle && enc != nil {
-		pt, err := crypto.OpenWithAAD(s.key, enc, itemAAD(it.ID, it.Type))
-		if err != nil {
-			log.Printf("cannot decrypt item %d: %v", it.ID, err)
-			it.Damaged = true
-		}
-		it.Body = string(pt)
-	}
+	s.openBody(&it, enc)
 	return &it, nil
+}
+
+func (s *Store) openBody(it *Item, enc []byte) {
+	if it.Type == TypeFile || it.Type == TypeBundle || enc == nil {
+		return
+	}
+	pt, err := crypto.OpenWithAAD(s.key, enc, itemAAD(it.ID, it.Type))
+	if err != nil {
+		log.Printf("cannot decrypt item %d: %v", it.ID, err)
+		it.Damaged = true
+	}
+	it.Body = string(pt)
+}
+
+// loadBodies decrypts the text of items that were read with metaCols.
+func (s *Store) loadBodies(items []*Item) error {
+	byID := map[int64]*Item{}
+	var args []any
+	for _, it := range items {
+		if it.Type != TypeFile && it.Type != TypeBundle {
+			byID[it.ID] = it
+			args = append(args, it.ID)
+		}
+	}
+	if len(args) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT id, body_enc FROM items WHERE id IN (?`+strings.Repeat(",?", len(args)-1)+`)`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var enc []byte
+		if err := rows.Scan(&id, &enc); err != nil {
+			return err
+		}
+		s.openBody(byID[id], enc)
+	}
+	return rows.Err()
 }
 
 func (s *Store) loadBundleFiles(items []*Item) error {
@@ -369,7 +406,7 @@ func (s *Store) FilteredTypeCounts(q, tag string) (tc TypeCounts) {
 		return
 	}
 
-	rows, err := s.db.Query(`SELECT ` + cols + ` FROM items`)
+	rows, err := s.db.Query(`SELECT ` + metaCols + ` FROM items`)
 	if err != nil {
 		return
 	}
@@ -393,6 +430,8 @@ func (s *Store) FilteredTypeCounts(q, tag string) (tc TypeCounts) {
 	return
 }
 
+// matchesItem searches titles, filenames, and tags. The text of an item is not searched, so that a
+// search does not have to decrypt all of them.
 func matchesItem(it *Item, qLower, tagLower string) bool {
 	if tagLower != "" && !hasTag(it.Tags, tagLower) {
 		return false
@@ -401,8 +440,7 @@ func matchesItem(it *Item, qLower, tagLower string) bool {
 		return true
 	}
 	if strings.Contains(strings.ToLower(it.Title), qLower) ||
-		strings.Contains(strings.ToLower(it.Filename), qLower) ||
-		strings.Contains(strings.ToLower(it.Body), qLower) {
+		strings.Contains(strings.ToLower(it.Filename), qLower) {
 		return true
 	}
 	for _, bf := range it.Files {
@@ -467,7 +505,8 @@ func itemDisplayTitle(it *Item) string {
 // ListQuery returns items matching type (or file section), search query, tag, and sort mode.
 func (s *Store) ListQuery(f ListFilter) ([]*Item, bool, error) {
 	_, _ = s.PurgeExpired()
-	query := `SELECT ` + cols + ` FROM items`
+	q := strings.ToLower(strings.TrimSpace(f.Q))
+	query := `SELECT ` + metaCols + ` FROM items`
 	var args []any
 	isSection := f.Type == SectionImage || f.Type == SectionDocument || f.Type == SectionMedia || f.Type == SectionArchive
 	if f.Type == TypeSnippet || f.Type == TypeNote || f.Type == TypeSecret || f.Type == TypeBundle {
@@ -502,7 +541,6 @@ func (s *Store) ListQuery(f ListFilter) ([]*Item, bool, error) {
 		return nil, false, err
 	}
 
-	q := strings.ToLower(strings.TrimSpace(f.Q))
 	tag := strings.ToLower(strings.TrimLeft(strings.TrimSpace(f.Tag), "#"))
 	var matched []*Item
 	for _, it := range scanned {
@@ -557,11 +595,14 @@ func (s *Store) ListQuery(f ListFilter) ([]*Item, bool, error) {
 		}
 		start = f.Offset
 	}
-	rest := matched[start:]
-	if f.Limit > 0 && len(rest) > f.Limit {
-		return rest[:f.Limit], true, nil
+	shown, hasMore := matched[start:], false
+	if f.Limit > 0 && len(shown) > f.Limit {
+		shown, hasMore = shown[:f.Limit], true
 	}
-	return rest, false, nil
+	if err := s.loadBodies(shown); err != nil {
+		return nil, false, err
+	}
+	return shown, hasMore, nil
 }
 
 // Update modifies title and body without altering tags or TTL.

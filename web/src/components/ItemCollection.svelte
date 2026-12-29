@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import {
     bundleFileDownloadUrl,
     bundleFilePreviewUrl,
@@ -7,6 +7,7 @@
     bundleFileZipEntryUrl,
     bundleFileZipUrl,
     fetchFileText,
+    fetchItem,
     fetchItemBody,
     fetchTextPreview,
     fetchZipEntries,
@@ -32,6 +33,7 @@
   } from '../lib/format';
   import { enhanceMarkdown } from '../lib/markdown';
   import type { LightboxImage } from './LightboxModal.svelte';
+  import Thumbnail from './Thumbnail.svelte';
 
   export type BurnConfirmIntent =
     | { item: VaultItem; kind: 'reveal' }
@@ -74,7 +76,13 @@
     Record<number, { text: string; secondsLeft: number; burned: boolean }>
   >({});
   let expandedLong = $state<Record<number, boolean>>({});
+  // Full versions of the expanded items that the list has only a preview of.
+  let fullItems = $state<Record<number, VaultItem>>({});
   let expandedRows = $state<Record<number, boolean>>({});
+
+  // Images a bundle shows before "Show all".
+  const GALLERY_PREVIEW = 6;
+  let expandedGalleries = $state<Record<number, boolean>>({});
   let copiedKey = $state('');
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
   let busyKey = $state('');
@@ -117,11 +125,12 @@
     if (it.type === 'bundle') {
       const imgs = bundleImages(it).length;
       const others = bundleOtherFiles(it).length;
-      if (imgs > 0) h += Math.min(330, Math.ceil(imgs / 3) * 110);
+      if (imgs > 0) h += Math.ceil(Math.min(imgs, GALLERY_PREVIEW) / 3) * 130;
+      if (imgs > GALLERY_PREVIEW) h += 34;
       if (others > 0) h += Math.min(185, others * 44) + (imgs > 0 ? 8 : 0);
       return h;
     }
-    const text = it.body || '';
+    const text = it.preview ?? it.body ?? '';
     const lineCount = text ? text.split('\n').length : 1;
     const wrappedLines = Math.max(lineCount, Math.ceil(text.length / 44));
     h += Math.min(175, 24 + wrappedLines * 21);
@@ -230,10 +239,50 @@
   }
 
   function isLongContent(it: VaultItem): boolean {
+    if (it.preview !== undefined) return true;
     const text = it.body || '';
     if (!text) return false;
     return text.length > 650 || text.split('\n').length > 12;
   }
+
+  async function toggleLong(it: VaultItem) {
+    const open = !expandedLong[it.id];
+    if (open && it.preview !== undefined) {
+      busyKey = `full:${it.id}`;
+      try {
+        fullItems = { ...fullItems, [it.id]: await fetchItem(it.id) };
+      } catch (err) {
+        if (err instanceof UnauthorizedError) {
+          onUnauthorized();
+          return;
+        }
+        onNotify(err instanceof Error ? err.message : 'Failed to load the full text');
+        return;
+      } finally {
+        busyKey = '';
+      }
+    }
+    expandedLong = { ...expandedLong, [it.id]: open };
+  }
+
+  // A refreshed list may hold changed items, so load the expanded ones again.
+  $effect(() => {
+    const listed = items;
+    untrack(() => {
+      for (const it of listed) {
+        if (it.preview === undefined || !expandedLong[it.id]) continue;
+        fetchItem(it.id)
+          .then((full) => {
+            if (items === listed) fullItems = { ...fullItems, [it.id]: full };
+          })
+          .catch((err) => {
+            if (err instanceof UnauthorizedError) return onUnauthorized();
+            // Better the current preview than text that may be out of date.
+            if (items === listed) expandedLong = { ...expandedLong, [it.id]: false };
+          });
+      }
+    });
+  });
 
   /** Hides a revealed secret, for example because it was just edited. */
   export function hideRevealed(id: number) {
@@ -530,8 +579,7 @@
     if (it.type === 'secret' || it.burnAfterRead) {
       return 'Encrypted';
     }
-    const len = new TextEncoder().encode(it.body || '').length;
-    return formatSize(len);
+    return formatSize(it.size);
   }
 </script>
 
@@ -724,41 +772,46 @@
   {:else if it.type === 'snippet'}
     {@const long = isLongContent(it)}
     {@const open = Boolean(expandedLong[it.id])}
+    {@const shown = (open && it.preview !== undefined && fullItems[it.id]) || it}
     <div class="collapsible" class:clamped={long && !open}>
-      <pre class="code-block mono">{it.body || ''}</pre>
+      <pre class="code-block mono">{shown.body ?? shown.preview ?? ''}</pre>
     </div>
     {#if long}
       <button
         type="button"
         class="expand-link"
-        onclick={() => (expandedLong = { ...expandedLong, [it.id]: !open })}
+        disabled={busyKey === `full:${it.id}`}
+        onclick={() => toggleLong(it)}
       >
-        {open ? 'Show less' : 'Show more'}
+        {busyKey === `full:${it.id}` ? 'Loading...' : open ? 'Show less' : 'Show more'}
       </button>
     {/if}
   {:else if it.type === 'note'}
     {@const long = isLongContent(it)}
     {@const open = Boolean(expandedLong[it.id])}
+    {@const shown = (open && it.preview !== undefined && fullItems[it.id]) || it}
     <div class="collapsible" class:clamped={long && !open}>
       <div
         class="note-block md"
         use:enhanceMarkdown={{
-          html: it.html || '',
+          html: shown.html || '',
+          partial: shown.preview !== undefined,
           interactiveTasks: !it.burnAfterRead,
           onToggleTask: (idx, _chk, revert) => handleChecklistToggle(it, idx, revert),
           onCopyCode: () => onNotify('Copied code block'),
         }}
       >
-        {@html it.html || ''}
+        {@html shown.html || ''}
       </div>
     </div>
     {#if long}
       <button
         type="button"
         class="expand-link"
-        onclick={() => (expandedLong = { ...expandedLong, [it.id]: !open })}
+        disabled={busyKey === `full:${it.id}`}
+        onclick={() => toggleLong(it)}
       >
-        {open ? 'Show less' : 'Show more'}
+        {busyKey === `full:${it.id}` ? 'Loading...' : open ? 'Show less' : 'Show more'}
       </button>
     {/if}
   {:else if it.type === 'secret'}
@@ -777,7 +830,7 @@
         onclick={() => openImageInLightbox(prevUrl)}
         aria-label={`Preview ${it.filename}`}
       >
-        <img src={itemThumbUrl(it.id)} alt={it.filename} loading="lazy" decoding="async" />
+        <Thumbnail src={itemThumbUrl(it.id)} alt={it.filename} />
       </button>
     {:else}
       {@render expandablePreview(
@@ -795,8 +848,9 @@
     {@const imgs = bundleImages(it)}
     {@const otherFiles = bundleOtherFiles(it)}
     {#if imgs.length > 0}
+      {@const allShown = Boolean(expandedGalleries[it.id])}
       <div class="bundle-gallery">
-        {#each imgs as img (img.id)}
+        {#each allShown ? imgs : imgs.slice(0, GALLERY_PREVIEW) as img (img.id)}
           {@const bPrev = bundleFilePreviewUrl(it.id, img.id)}
           <button
             type="button"
@@ -805,11 +859,21 @@
             aria-label={`Preview ${img.filename}`}
             title={`${img.filename} · ${formatSize(img.size)}`}
           >
-            <img src={bundleFileThumbUrl(it.id, img.id)} alt={img.filename} loading="lazy" decoding="async" />
+            <Thumbnail src={bundleFileThumbUrl(it.id, img.id)} alt={img.filename} square />
             <span class="gallery-cap mono">{img.filename}</span>
           </button>
         {/each}
       </div>
+      {#if imgs.length > GALLERY_PREVIEW}
+        <button
+          type="button"
+          class="expand-link"
+          aria-expanded={allShown}
+          onclick={() => (expandedGalleries = { ...expandedGalleries, [it.id]: !allShown })}
+        >
+          {allShown ? 'Show fewer images' : `Show all ${imgs.length} images`}
+        </button>
+      {/if}
     {/if}
     {#if otherFiles.length > 0}
       <ul class="bundle-files">
@@ -1457,12 +1521,6 @@
     background: var(--bg);
     width: 100%;
   }
-  .thumb-btn img {
-    display: block;
-    width: 100%;
-    height: 170px;
-    object-fit: cover;
-  }
   .media-wrap video {
     width: 100%;
     max-height: 240px;
@@ -1546,8 +1604,6 @@
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(92px, 1fr));
     gap: 6px;
-    max-height: 330px;
-    overflow-y: auto;
   }
   .gallery-item {
     padding: 0;
@@ -1557,12 +1613,6 @@
     background: var(--bg);
     border: 1px solid var(--border);
     border-radius: 6px;
-  }
-  .gallery-item img {
-    width: 100%;
-    height: 82px;
-    object-fit: cover;
-    display: block;
   }
   .gallery-cap {
     font-size: 10px;

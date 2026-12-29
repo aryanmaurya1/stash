@@ -21,6 +21,8 @@ export interface VaultItem {
   size: number;
   body?: string;
   html?: string;
+  /** The start of a long text. The list then has no body, and html covers only this part. */
+  preview?: string;
   mediaKind: MediaKind;
   isZip: boolean;
   files?: BundleFile[];
@@ -313,6 +315,11 @@ export function createItemWithProgress(
     promise,
     abort: () => xhr.abort(),
   };
+}
+
+/** Fetches one item with its full text, where the list may only have a preview. */
+export async function fetchItem(id: number): Promise<VaultItem> {
+  return parseJSON<VaultItem>(await fetch(apiUrl(`api/items/${id}`), { headers: XHR_HEADERS }));
 }
 
 export async function fetchItemBody(id: number, burn = false): Promise<string> {

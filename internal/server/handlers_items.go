@@ -322,7 +322,7 @@ func (a *App) thumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		a.serveBlobPreview(w, r, it.BlobName, it.Filename, it.CreatedAt)
+		http.Error(w, "no thumbnail for this image", http.StatusUnprocessableEntity)
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")
@@ -429,7 +429,7 @@ func (a *App) bundleFilePreview(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *App) bundleFileThumb(w http.ResponseWriter, r *http.Request) {
-	it, bf := a.bundleItemFile(w, r)
+	_, bf := a.bundleItemFile(w, r)
 	if bf == nil {
 		return
 	}
@@ -445,7 +445,7 @@ func (a *App) bundleFileThumb(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !ok {
-		a.serveBlobPreview(w, r, bf.BlobName, bf.Filename, it.CreatedAt)
+		http.Error(w, "no thumbnail for this image", http.StatusUnprocessableEntity)
 		return
 	}
 	w.Header().Set("Content-Type", "image/jpeg")

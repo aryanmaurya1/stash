@@ -377,6 +377,66 @@
       await openComposer();
     },
 
+    async 'a large bundle shows a few square images, then all of them'() {
+      const canvas = document.createElement('canvas');
+      canvas.width = 60;
+      canvas.height = 120;
+      canvas.getContext('2d').fillRect(0, 0, 60, 120);
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/png'));
+      const fd = new FormData();
+      fd.set('type', 'bundle');
+      fd.set('title', 'GALLERY');
+      for (let i = 1; i <= 22; i++) fd.append('files', blob, `photo${i}.png`);
+      const res = await fetch('/api/items', { method: 'POST', headers: H, body: fd });
+      same('upload', res.ok, true);
+      await refreshUntil('GALLERY');
+      const images = () => $$('.gallery-item img', card('GALLERY'));
+      const squashed = () =>
+        $$('.gallery-item', card('GALLERY')).filter((t) => t.clientHeight < t.clientWidth).length;
+      same('collapsed: images, squashed', [images().length, squashed()], [6, 0]);
+      button('Show all 22 images', card('GALLERY')).click();
+      await until('all the images', () => images().length === 22);
+      same('expanded: squashed', squashed(), 0);
+      button('Show fewer images', card('GALLERY')).click();
+      await until('fewer images', () => images().length === 6);
+    },
+
+    async 'an image without a thumbnail says so and still opens'() {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 40;
+      const blob = await new Promise((r) => canvas.toBlob(r, 'image/webp'));
+      same('format', blob.type, 'image/webp');
+      await add({ type: 'file', title: 'NOTHUMB', file: new File([blob], 'photo.webp') });
+      await refreshUntil('NOTHUMB');
+      await until('the message', () => card('NOTHUMB').textContent.includes("Thumbnail can't be generated"));
+      labelled('Preview photo.webp', card('NOTHUMB')).click();
+      const full = await until('the image', () => $('.lb-stage .img-btn img'));
+      await until('the original', () => full.naturalWidth === 40);
+    },
+
+    async 'a long note loads in full when expanded, copied, or edited'() {
+      allowClipboard();
+      const long = '- [ ] first\n' + '- [ ] another line\n'.repeat(500) + '- [ ] the-end';
+      await add({ type: 'note', title: 'LONGNOTE', body: long });
+      const c = await refreshUntil('LONGNOTE');
+      const shows = (t) => card('LONGNOTE').textContent.includes(t);
+      same('end in the preview', shows('the-end'), false);
+      labelled('Copy to clipboard', c).click();
+      await until('the copy', () => copied);
+      same('copied all', copied.replaceAll('\r\n', '\n') === long, true); // forms send line ends as CRLF
+      button('Show more', c).click();
+      await until('the full note', () => shows('the-end'));
+      const boxes = () => $$('input[type=checkbox]', card('LONGNOTE'));
+      boxes().at(-1).click();
+      await until('the tick', () => toast() === 'Checklist updated' && boxes().at(-1).checked && !boxes().at(-1).disabled);
+      same('still in full', [boxes().length, shows('the-end')], [502, true]);
+      button('Show less', card('LONGNOTE')).click();
+      await until('the preview', () => !shows('the-end'));
+      labelled('Edit item', card('LONGNOTE')).click();
+      const ta = await until('the text', () => $('textarea', editor()));
+      same('edits all', ta.value, long.replace('[ ] the-end', '[x] the-end'));
+    },
+
     async 'only used-up share links are called consumed'(step) {
       const views = ['0', '1', '3'];
       const want = [false, true, false];

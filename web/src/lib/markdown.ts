@@ -5,6 +5,8 @@ export interface MarkdownActionParams {
   interactiveTasks?: boolean;
   onToggleTask?: (index: number, checked: boolean, revert: () => void) => void;
   onCopyCode?: () => void;
+  /** The text is cut short, so its last code block may be too: offer no copy buttons. */
+  partial?: boolean;
 }
 
 export function enhanceMarkdown(node: HTMLElement, initial: MarkdownActionParams) {
@@ -12,7 +14,7 @@ export function enhanceMarkdown(node: HTMLElement, initial: MarkdownActionParams
 
   function apply() {
     // Wrap <pre> blocks with a copy button
-    const pres = Array.from(node.querySelectorAll('pre'));
+    const pres = params.partial ? [] : Array.from(node.querySelectorAll('pre'));
     for (const pre of pres) {
       if (pre.parentElement?.classList.contains('md-pre-wrap')) continue;
       const wrap = document.createElement('div');

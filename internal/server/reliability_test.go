@@ -378,3 +378,79 @@ func TestShareAPISeparatesUnlimitedFromUsedUp(t *testing.T) {
 		}
 	}
 }
+
+func TestImageWithoutThumbnailIsRefused(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.Routes()
+	c := login(t, srv)
+	data := []byte("RIFF\x04\x00\x00\x00WEBP")
+	id, err := a.store.AddFile("", "photo.webp", bytes.NewReader(data))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w := do(srv, c, "GET", fmt.Sprintf("/api/items/%d/thumb", id), nil, ""); w.Code != 422 {
+		t.Errorf("thumb: code=%d, want 422", w.Code)
+	}
+	if w := do(srv, c, "GET", fmt.Sprintf("/api/items/%d/preview", id), nil, ""); w.Code != 200 || !bytes.Equal(w.Body.Bytes(), data) {
+		t.Errorf("preview: code=%d, want the original", w.Code)
+	}
+}
+
+func TestLongTextIsListedAsPreview(t *testing.T) {
+	a, _ := testApp(t)
+	srv := a.Routes()
+	c := login(t, srv)
+	long := strings.Repeat("é", 5000) + "THE-END"
+	id, err := a.store.AddText("note", "Long", long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.store.AddText("note", "Short", "short text"); err != nil {
+		t.Fatal(err)
+	}
+	secret, err := a.store.AddText("secret", "Key", long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"", "?q=long", "?sort=title"} {
+		var out struct{ Items []apiVaultItem }
+		if err := json.Unmarshal(do(srv, c, "GET", "/api/items"+query, nil, "").Body.Bytes(), &out); err != nil {
+			t.Fatal(err)
+		}
+		for _, it := range out.Items {
+			switch it.Title {
+			case "Long":
+				if it.Body != "" || it.Preview == "" || len(it.Preview) > previewBytes || !strings.HasPrefix(long, it.Preview) || strings.Contains(it.HTML, "THE-END") || it.Size != int64(len(long)) {
+					t.Errorf("%q: long note: body=%d preview=%d html=%d size=%d", query, len(it.Body), len(it.Preview), len(it.HTML), it.Size)
+				}
+			case "Short":
+				if it.Body != "short text" || it.Preview != "" {
+					t.Errorf("%q: short note: %+v", query, it)
+				}
+			case "Key":
+				if it.Body != "" || it.Preview != "" {
+					t.Errorf("%q: secret text was listed", query)
+				}
+			}
+		}
+	}
+	if w := do(srv, c, "GET", "/api/items?q=the-end", nil, ""); strings.Contains(w.Body.String(), `"title":"Long"`) || !strings.Contains(w.Body.String(), `"all":0`) {
+		t.Error("search looked at the text of items")
+	}
+	get := func(id int64) (it apiVaultItem) {
+		w := do(srv, c, "GET", fmt.Sprintf("/api/items/%d", id), nil, "")
+		if err := json.Unmarshal(w.Body.Bytes(), &it); err != nil {
+			t.Fatal(w.Code, err)
+		}
+		return it
+	}
+	if it := get(id); it.Body != long || !strings.Contains(it.HTML, "THE-END") {
+		t.Error("the full note is incomplete")
+	}
+	if it := get(secret); it.Body != "" || it.Preview != "" {
+		t.Error("the text of a secret was sent")
+	}
+	if w := do(srv, nil, "GET", fmt.Sprintf("/api/items/%d", id), nil, ""); w.Code != 401 {
+		t.Errorf("signed out: code=%d, want 401", w.Code)
+	}
+}
