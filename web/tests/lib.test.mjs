@@ -4,10 +4,17 @@ import { afterEach, test } from 'node:test';
 import { copyToClipboard } from '../src/lib/format.ts';
 import { isTextPaste } from '../src/lib/paste.ts';
 import { readSharedText, shareResultMessage } from '../src/lib/shared.ts';
+import { applyTheme, getInitialTheme } from '../src/lib/theme.ts';
 
 const realNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+const realWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+const realLocalStorage = Object.getOwnPropertyDescriptor(globalThis, 'localStorage');
 afterEach(() => {
   Object.defineProperty(globalThis, 'navigator', realNavigator);
+  if (realWindow) Object.defineProperty(globalThis, 'window', realWindow);
+  else delete globalThis.window;
+  if (realLocalStorage) Object.defineProperty(globalThis, 'localStorage', realLocalStorage);
+  else delete globalThis.localStorage;
   delete globalThis.document;
 });
 
@@ -82,4 +89,29 @@ test('shareResultMessage only speaks up when something was not saved', () => {
   assert.match(shareResultMessage('too_large', 25), /Nothing was saved.*25 MB/);
   assert.match(shareResultMessage('failed', 25), /could not be saved/);
   assert.match(shareResultMessage('files_lost', 25), /signed out/);
+});
+
+test('theme helpers tolerate blocked localStorage without throwing', () => {
+  const denied = () => {
+    throw new Error('SecurityError');
+  };
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: { getItem: denied, setItem: denied },
+  });
+  Object.defineProperty(globalThis, 'window', {
+    configurable: true,
+    value: { matchMedia: () => ({ matches: false }) },
+  });
+  let appliedAttr = '';
+  let metaColor = '';
+  globalThis.document = {
+    documentElement: { setAttribute: (_k, v) => (appliedAttr = v) },
+    querySelector: () => ({ setAttribute: (_k, v) => (metaColor = v) }),
+  };
+
+  assert.equal(getInitialTheme(), 'dark');
+  applyTheme('light');
+  assert.equal(appliedAttr, 'light');
+  assert.equal(metaColor, '#f6f8fa');
 });

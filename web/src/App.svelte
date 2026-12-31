@@ -66,8 +66,24 @@
   );
   let page = $state(Math.max(1, parseInt(initParams.get('page') || '1', 10) || 1));
 
+  function readStorage(key: string): string | null {
+    try {
+      return localStorage.getItem(key);
+    } catch {
+      return null;
+    }
+  }
+
+  function writeStorage(key: string, value: string) {
+    try {
+      localStorage.setItem(key, value);
+    } catch {
+      // Ignore storage errors when storage is blocked or full.
+    }
+  }
+
   let viewMode = $state<'grid' | 'table'>(
-    localStorage.getItem('stash-view') === 'table' ? 'table' : 'grid'
+    readStorage('stash-view') === 'table' ? 'table' : 'grid'
   );
 
   let items = $state<VaultItem[]>([]);
@@ -180,7 +196,7 @@
 
   function setViewMode(mode: 'grid' | 'table') {
     viewMode = mode;
-    localStorage.setItem('stash-view', mode);
+    writeStorage('stash-view', mode);
   }
 
   function openComposer() {
